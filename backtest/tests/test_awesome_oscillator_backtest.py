@@ -1,0 +1,52 @@
+import os
+
+import numpy as np
+import pandas as pd
+
+import offline_manifest as om
+from atr import ensure_atr_indicator
+from backtester import Backtester
+from parity_diff import ParityConfig
+from registry_loader import load_registry
+
+NAME = "awesome_oscillator"
+PARAMS = {"fast_period": 1, "slow_period": 2}
+REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+MANIFEST = os.path.join(REPO, "backtest", "candidates", "awesome_oscillator_1660", "study_manifest.json")
+TIME_STOP = {"name": "time_stop", "params": {"max_bars": 20}}
+
+
+def _frame(mids, jump_rows=None):
+    mids = np.asarray(mids, dtype=float)
+    df = pd.DataFrame({"open": mids, "high": mids + 1.0, "low": mids - 1.0, "close": mids,
+                       "volume": np.ones(len(mids))})
+    for i, row in (jump_rows or {}).items():
+        df.iloc[i] = row
+    df.index = pd.date_range("2026-01-01", periods=len(df), freq="4h")
+    return df
+
+
+def _signals(df):
+    out = load_registry("futures").apply_strategy(NAME, df, PARAMS)
+    return ensure_atr_indicator(out)
+
+
+def _bt(**kw):
+    base = dict(initial_capital=1000.0, platform="hyperliquid",
+                open_strategy={"name": NAME, "params": PARAMS},
+                close_strategies=[{"name": "time_stop", "params": {"max_bars": 3}}],
+                stop_loss_atr_mult=1.0, direction="both", comparison_mode="approximate")
+    base.update(kw)
+    return Backtester(**base)
+
+
+def _frozen_frame(rows=520):
+    manifest = om.load_manifest(MANIFEST)
+    dataset = om.dataset_by_key(manifest, "BTC 4h")
+    frame, _, _ = om.window_frame(manifest, dataset, "test")
+    return frame.iloc[-rows:].copy()
+
+
+def _parity_cfg(**kw):
+    return ParityConfig(strategy_name=NAME, registry="futures", platform="hyperliquid",
+                        close_refs=[TIME_STOP], comparison_mode="approximate", **kw)

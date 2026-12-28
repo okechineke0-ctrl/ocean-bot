@@ -1,0 +1,196 @@
+import os
+import sys
+from fractions import Fraction
+
+import numpy as np
+import pandas as pd
+
+from shared_strategies.open.conftest import load_module
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.abspath(os.path.join(_HERE, "..", ".."))
+_TOOLS = os.path.join(_ROOT, "shared_tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+_FUTURES = load_module(
+    "_rvi_futures_strategies_test", os.path.join(_HERE, "futures", "strategies.py"))
+_CHECK_HL = load_module(
+    "_rvi_check_hyperliquid_test", os.path.join(_ROOT, "shared_scripts", "check_hyperliquid.py"))
+
+from close_registry_loader import evaluate as close_evaluate
+from strategy_composition import evaluate_open_close, finalize_decision
+
+NAME = "relative_vigor_index"
+SMALL = {"period": 3, "zero_line_filter": True}
+NEED_SMALL = 3 + 7
+TOLERANCE = 1e-12
+
+
+def run(df, params=None):
+    return _FUTURES.apply_strategy(NAME, df, params)
+
+
+def frame(rows, start="2026-01-01", freq="4h"):
+    df = pd.DataFrame(rows, columns=["open", "high", "low", "close"], dtype=float)
+    df["volume"] = 1.0
+    df.index = pd.date_range(start, periods=len(df), freq=freq)
+    return df
+
+
+def doji(n, px=100.0):
+    return [(px, px + 1.0, px - 1.0, px)] * n
+
+
+def bar(o, c, pad=1.0):
+    return (o, max(o, c) + pad, min(o, c) - pad, c)
+
+
+def reference(df, period, zero_line_filter=True):
+    o = [Fraction(float(x)) for x in df["open"]]
+    h = [Fraction(float(x)) for x in df["high"]]
+    lo = [Fraction(float(x)) for x in df["low"]]
+    c = [Fraction(float(x)) for x in df["close"]]
+    n = len(o)
+    w = (1, 2, 2, 1)
+    sn, sd = [None] * n, [None] * n
+    for t in range(3, n):
+        sn[t] = sum(w[k] * (c[t - k] - o[t - k]) for k in range(4)) / 6
+        sd[t] = sum(w[k] * (h[t - k] - lo[t - k]) for k in range(4)) / 6
+    rvi = [None] * n
+    for t in range(period + 2, n):
+        num = sum(sn[t - j] for j in range(period)) / period
+        den = sum(sd[t - j] for j in range(period)) / period
+        rvi[t] = num / den if den > 0 else None
+    sig = [None] * n
+    for t in range(period + 5, n):
+        vals = [rvi[t - k] for k in range(4)]
+        if all(v is not None for v in vals):
+            sig[t] = sum(w[k] * vals[k] for k in range(4)) / 6
+    events = [0] * n
+    edge = [False] * n
+    for t in range(period + 6, n):
+        if sig[t] is None or sig[t - 1] is None:
+            continue
+        d0, d1 = rvi[t] - sig[t], rvi[t - 1] - sig[t - 1]
+        edge[t] = any(v != 0 and abs(v) <= TOLERANCE for v in (d0, d1, rvi[t]))
+        if d1 <= 0 < d0 and (rvi[t] > 0 or not zero_line_filter):
+            events[t] = 1
+        elif d1 >= 0 > d0 and (rvi[t] < 0 or not zero_line_filter):
+            events[t] = -1
+    return rvi, sig, events, edge
+
+
+def market(n=520, seed=1666, step="4h"):
+    rng = np.random.RandomState(seed)
+    t = np.arange(n)
+    close = np.round(1000 + 40 * np.sin(t / 25.0) + np.cumsum(rng.randn(n) * 4.0))
+    open_ = np.concatenate([[close[0]], close[:-1]]) + np.round(rng.randn(n) * 2.0)
+    span = np.round(np.abs(rng.randn(n)) * 5.0) + 1.0
+    high = np.maximum(open_, close) + span
+    low = np.minimum(open_, close) - span
+    df = pd.DataFrame({"open": open_, "high": high, "low": low, "close": close, "volume": 1.0})
+    df.index = pd.date_range("2025-01-01", periods=n, freq=step)
+    return df
+
+
+def mirror(df, k=4000.0):
+    out = df.copy()
+    out["open"] = k - df["open"]
+    out["close"] = k - df["close"]
+    out["high"] = k - df["low"]
+    out["low"] = k - df["high"]
+    return out
+
+
+def test_zero_line_filter_blocks_cross_on_wrong_side_and_ablation_allows_it():
+    rows = [bar(100.0 - 3 * i, 97.0 - 3 * i) for i in range(14)]
+    rows.append(bar(58.0, 57.0))
+    on = run(frame(rows), SMALL)
+    assert on["rvi"].iloc[-1] < 0 and on["rvi_diff"].iloc[-1] > 0
+    assert on["signal"].iloc[-1] == 0 and on["rvi_reason"].iloc[-1] == "zero_line_filter"
+    assert bool(on["rvi_zero_line_filter"].iloc[-1])
+    off = run(frame(rows), {"period": 3, "zero_line_filter": False})
+    assert off["signal"].iloc[-1] == 1 and off["rvi_reason"].iloc[-1] == "entry_long"
+
+
+INVALID_PARAMS = [
+    {"period": True},
+    {"period": 10.5},
+    {"period": 1},
+    {"period": 101},
+    {"period": float("nan")},
+    {"period": "10"},
+    {"zero_line_filter": 1},
+    {"zero_line_filter": "true"},
+    {"zero_line_filter": None},
+]
+
+
+def trend(n, step, seed):
+    rng = np.random.RandomState(seed)
+    base = 1000.0 + step * np.arange(n) + np.round(rng.randn(n) * 3.0)
+    open_ = base
+    close = base + np.sign(step) * (2.0 + np.abs(np.round(rng.randn(n) * 3.0)))
+    high = np.maximum(open_, close) + 1.0
+    low = np.minimum(open_, close) - 1.0
+    df = pd.DataFrame({"open": open_, "high": high, "low": low, "close": close, "volume": 1.0})
+    df.index = pd.date_range("2026-01-01", periods=n, freq="4h")
+    return df
+
+
+COLS = ["signal", "rvi", "rvi_signal", "rvi_diff", "rvi_prev_diff", "rvi_reason", "rvi_valid"]
+
+
+def _same(a, b):
+    for col in COLS:
+        x, y = a[col], b[col]
+        if isinstance(x, float) and np.isnan(x):
+            assert isinstance(y, float) and np.isnan(y), col
+        else:
+            assert x == y, (col, x, y)
+
+
+def _compose(df, position_side, position_ctx=None, params=None):
+    evaluation = evaluate_open_close(
+        _FUTURES.apply_strategy, _FUTURES.get_strategy, df, NAME, NAME,
+        ["time_stop"], position_side, params, position_ctx,
+        close_evaluate=close_evaluate,
+        market_ctx={"mark_price": float(df["close"].iloc[-1])},
+        close_params_by_name={"time_stop": {"max_bars": 5}},
+    )
+    return evaluation, finalize_decision(evaluation, position_side)
+
+
+ENTRY = doji(12) + [bar(100.0, 104.0)]
+
+
+def test_composer_close_wins_over_entry_and_survives_bad_entry_data():
+    due = {"side": "long", "bars_held": 5, "avg_cost": 100.0, "current_quantity": 1.0}
+    _, both = _compose(frame(ENTRY), "long", due, params=SMALL)
+    assert both["close_fraction"] == 1.0 and both["signal"] == -1
+
+    bad = ENTRY[:-1] + [(100.0, float("nan"), 99.0, 104.0)]
+    evaluation, decision = _compose(frame(bad), "long", due, params=SMALL)
+    assert evaluation.open_result_df["rvi_reason"].iloc[-1] == "nonfinite_input"
+    assert decision["open_action"] == "none"
+    assert decision["close_fraction"] == 1.0 and decision["signal"] == -1
+
+    short_due = {"side": "short", "bars_held": 7, "avg_cost": 100.0, "current_quantity": 1.0}
+    gapped = frame(ENTRY).drop(frame(ENTRY).index[10])
+    evaluation, short_close = _compose(gapped, "short", short_due, params=SMALL)
+    assert evaluation.open_result_df["rvi_reason"].iloc[-1] == "cadence_gap"
+    assert short_close["close_fraction"] == 1.0 and short_close["signal"] == 1
+
+
+def _hl_candles(df):
+    return [[int(ts.value // 1_000_000), r.open, r.high, r.low, r.close, r.volume]
+            for ts, r in df.iterrows()]
+
+
+def test_production_hyperliquid_dataframe_is_evaluated_with_its_timestamps():
+    df = _CHECK_HL._make_dataframe(_hl_candles(market(200)))
+    direct = run(market(200))
+    out = run(df)
+    assert out["signal"].tolist() == direct["signal"].tolist()
+    assert out["rvi_reason"].iloc[-1] != "missing_timestamps"

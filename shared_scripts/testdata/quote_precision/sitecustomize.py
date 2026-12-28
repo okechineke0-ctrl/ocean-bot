@@ -1,0 +1,316 @@
+import importlib.abc
+import importlib.machinery
+import json
+import math
+import os
+import socket
+import sys
+import time
+
+_ACTIVE = os.environ.get("QP_STUB") == "1"
+
+
+def _float_env(name):
+    raw = os.environ.get(name, "")
+    if raw == "":
+        return None
+    return float(raw)
+
+
+def _quote_mode():
+    raw = os.environ.get("QP_QUOTE", "")
+    if raw == "":
+        return "absent", None
+    if raw == "error":
+        return "error", None
+    return "value", float(raw)
+
+
+def _closes(close, n):
+    shape = os.environ.get("QP_SHAPE", "wave")
+    if shape == "cross_up":
+        return [close * (0.8 - 0.0001 * i) for i in range(n - 1)] + [close]
+    if shape == "cross_down":
+        return [close * (1.25 + 0.0001 * i) for i in range(n - 1)] + [close]
+    if shape == "ifvg_up":
+        tail = [97.5, 97.5, 97.5, 97.5, 103.0]
+        return [close * 1.0151517] * (n - len(tail) - 1) + [close * x / 100.0 for x in tail] + [close]
+    if shape == "ifvg_down":
+        tail = [102.5, 102.5, 102.5, 102.5, 97.0]
+        return [close * 0.9851517] * (n - len(tail) - 1) + [close * x / 100.0 for x in tail] + [close]
+    return [close * (1.0 + 0.04 * math.sin(i / 4.0) + 0.0005 * (i - n)) for i in range(n - 1)] + [close]
+
+
+def _candles(close, n, step_ms):
+    end_ms = (int(time.time() * 1000) // step_ms) * step_ms
+    if os.environ.get("QP_ALL_CLOSED") == "1":
+        end_ms -= step_ms
+    start_ms = end_ms - (n - 1) * step_ms
+    closes = _closes(close, n)
+    out = []
+    for i, c in enumerate(closes):
+        o = closes[i - 1] if i > 0 else c
+        hi = max(o, c) * 1.01
+        lo = min(o, c) * 0.99
+        out.append([start_ms + i * step_ms, o, hi, lo, c, 1000.0 + (i % 17) * 25.0])
+    return out
+
+
+def _step_ms(timeframe):
+    units = {"m": 60_000, "h": 3_600_000, "d": 86_400_000}
+    tf = str(timeframe or "1h")
+    try:
+        return int(tf[:-1]) * units[tf[-1]]
+    except (KeyError, ValueError):
+        return 3_600_000
+
+
+def _log(record):
+    path = os.environ.get("QP_LOG", "")
+    if not path:
+        return
+    with open(path, "a") as f:
+        f.write(json.dumps(record) + "\n")
+
+
+def _daily_mode():
+    raw = os.environ.get("QP_DAILY", "")
+    if raw == "":
+        return "default", None
+    if raw in ("error", "429", "503", "timeout"):
+        return raw, None
+    return "closes", json.loads(raw)
+
+
+def _daily_rows(closes, step_ms):
+    end_ms = (int(time.time() * 1000) // step_ms) * step_ms
+    start_ms = end_ms - (len(closes) - 1) * step_ms
+    return [[start_ms + i * step_ms, c, c, c, c, 1000.0] for i, c in enumerate(closes)]
+
+
+def _raise_daily(ccxt, exchange_id, mode):
+    url = "https://stub.invalid/" + exchange_id + "/klines?interval=1d"
+    if mode == "429":
+        raise ccxt.RateLimitExceeded(exchange_id + " GET " + url + " 429 Too Many Requests")
+    if mode == "503":
+        raise ccxt.ExchangeNotAvailable(exchange_id + " GET " + url + " 503 Service Unavailable")
+    if mode == "timeout":
+        raise ccxt.RequestTimeout(exchange_id + " GET " + url + " request timed out (10000 ms)")
+    raise ccxt.NetworkError("quote precision stub: daily history failure for " + exchange_id)
+
+
+_MODEL_PRICES_SERVED = [0]
+
+
+def _noise():
+    if os.environ.get("QP_STDOUT_NOISE") == "1":
+        sys.stdout.write("quote precision stub stdout noise\n")
+        sys.stdout.flush()
+
+
+def _install_model_price_controls():
+    fail_after = os.environ.get("QP_OPTION_QUOTE_FAIL_AFTER", "")
+    greeks_raw = os.environ.get("QP_OPTION_GREEKS", "")
+    if fail_after == "" and greeks_raw == "":
+        return
+
+    def wrap(real):
+        def bs_price_and_greeks(*args, **kwargs):
+            _MODEL_PRICES_SERVED[0] += 1
+            if fail_after != "" and _MODEL_PRICES_SERVED[0] > int(fail_after):
+                _log({"call": "model_price", "mode": "error"})
+                raise sys.modules["option_data"].OptionDataUnavailable(
+                    "option model unavailable: quote precision stub model failure")
+            _log({"call": "model_price", "mode": "value"})
+            price, greeks = real(*args, **kwargs)
+            if greeks_raw:
+                greeks = json.loads(greeks_raw)
+            return price, greeks
+        return bs_price_and_greeks
+
+    class PricingFinder(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, path, target=None):
+            if name != "pricing":
+                return None
+            spec = importlib.machinery.PathFinder.find_spec(name, path)
+            if spec is None or not str(spec.origin or "").endswith(os.path.join("shared_tools", "pricing.py")):
+                return spec
+            loader = spec.loader
+            original = loader.exec_module
+
+            def exec_module(module):
+                original(module)
+                module.bs_price_and_greeks = wrap(module.bs_price_and_greeks)
+
+            loader.exec_module = exec_module
+            return spec
+
+    sys.meta_path.insert(0, PricingFinder())
+
+
+class _LazyPatchFinder(importlib.abc.MetaPathFinder):
+    def __init__(self, patches):
+        self._patches = patches
+
+    def find_spec(self, name, path, target=None):
+        patch = self._patches.get(name)
+        if patch is None:
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(name, path)
+        if spec is None or spec.loader is None:
+            return None
+        original = spec.loader.exec_module
+
+        def exec_module(module):
+            original(module)
+            patch(module)
+
+        spec.loader.exec_module = exec_module
+        return spec
+
+
+def _patch_on_import(patches):
+    for name in patches:
+        if name in sys.modules:
+            raise RuntimeError("offline stub: %s was imported before its patch" % name)
+    sys.meta_path.insert(0, _LazyPatchFinder(patches))
+
+
+def _install():
+    real_connect = socket.socket.connect
+
+    def blocked_connect(self, address, *args, **kwargs):
+        if self.family in (socket.AF_INET, socket.AF_INET6):
+            raise OSError("network blocked by the quote precision stub: %r" % (address,))
+        return real_connect(self, address, *args, **kwargs)
+
+    socket.socket.connect = blocked_connect
+
+    close = _float_env("QP_CLOSE")
+    if close is None:
+        close = 100.0
+    n_candles = int(os.environ.get("QP_CANDLES") or "300")
+    tickers_raw = os.environ.get("QP_TICKERS", "")
+    tickers = json.loads(tickers_raw) if tickers_raw else None
+    closes_raw = os.environ.get("QP_CLOSES", "")
+    closes = json.loads(closes_raw) if closes_raw else {}
+
+    def patch_ccxt(ccxt):
+        def fetch_ticker(self, symbol, params=None):
+            _log({"call": "fetch_ticker", "exchange": self.id, "symbol": symbol})
+            _noise()
+            if tickers is not None:
+                if symbol not in tickers:
+                    raise ccxt.BadSymbol("quote precision stub has no ticker for " + symbol)
+                entry = tickers[symbol]
+                if isinstance(entry, dict):
+                    return entry
+                return {"symbol": symbol, "last": entry}
+            mode, value = _quote_mode()
+            if mode == "value":
+                return {"symbol": symbol, "last": value}
+            raise ccxt.NetworkError("quote precision stub: no quote for " + symbol)
+
+        minute_bars_raw = os.environ.get("QP_MINUTE_BARS", "")
+        minute_bars = json.loads(minute_bars_raw) if minute_bars_raw else None
+
+        def fetch_ohlcv(self, symbol, timeframe="1m", since=None, limit=None, params=None):
+            _log({"call": "fetch_ohlcv", "exchange": self.id, "symbol": symbol, "timeframe": timeframe, "since": since, "limit": limit})
+            _noise()
+            if minute_bars is not None and timeframe == "1m" and since is not None:
+                rows = minute_bars.get(symbol, [])
+                if rows == "error":
+                    raise ccxt.NetworkError("quote precision stub: minute candle failure for " + symbol)
+                if rows == "429":
+                    raise ccxt.RateLimitExceeded(self.id + " GET https://stub.invalid/klines?interval=1m 429 Too Many Requests")
+                rows = [r for r in rows if r[0] >= since]
+                return rows[:int(limit)] if limit else rows
+            if timeframe == "1d":
+                mode, daily = _daily_mode()
+                if mode == "closes":
+                    rows = _daily_rows(daily, _step_ms("1d"))
+                    if limit:
+                        rows = rows[-int(limit):]
+                    return rows
+                if mode != "default":
+                    _raise_daily(ccxt, self.id, mode)
+            rows = _candles(float(closes.get(symbol, close)), n_candles, _step_ms(timeframe))
+            if limit:
+                rows = rows[-int(limit):]
+            return rows
+
+        def load_markets(self, reload=False, params=None):
+            return {}
+
+        for cls in (ccxt.Exchange, ccxt.binance, ccxt.binanceus):
+            cls.fetch_ticker = fetch_ticker
+            cls.fetch_ohlcv = fetch_ohlcv
+            cls.load_markets = load_markets
+
+    def patch_yfinance(yfinance):
+        import pandas as pd
+
+        def dated_history(self, interval, kwargs):
+            _log({"call": "yahoo_history_window", "symbol": getattr(self, "ticker", ""), "interval": interval,
+                  "start": kwargs.get("start"), "end": kwargs.get("end"), "auto_adjust": kwargs.get("auto_adjust"),
+                  "back_adjust": kwargs.get("back_adjust"), "actions": kwargs.get("actions")})
+            raw = os.environ.get("QP_DAILY_BARS", "")
+            if raw == "error":
+                raise RuntimeError("503 Server Error: Service Unavailable for url: https://stub.invalid/yahoo/chart")
+            start, end = pd.Timestamp(kwargs["start"]), pd.Timestamp(kwargs["end"])
+            rows = [b for b in (json.loads(raw) if raw else []) if start <= pd.Timestamp(b["date"]) < end]
+            index = pd.DatetimeIndex([pd.Timestamp(b["date"]).tz_localize("America/New_York") for b in rows])
+            closes = [float(b["close"]) for b in rows]
+            return pd.DataFrame({"Open": closes, "High": closes, "Low": closes, "Close": closes, "Volume": [1.0] * len(rows),
+                                 "Dividends": [0.0] * len(rows), "Stock Splits": [float(b.get("split", 0)) for b in rows]},
+                                index=index)
+
+        def history(self, period=None, interval=None, *args, **kwargs):
+            if "start" in kwargs or "end" in kwargs:
+                return dated_history(self, interval, kwargs)
+            _log({"call": "yahoo_history", "symbol": getattr(self, "ticker", ""), "period": period, "interval": interval})
+            if period == "1d" and interval is None:
+                mode, value = _quote_mode()
+                if mode == "error":
+                    raise RuntimeError("quote precision stub: yahoo quote failure")
+                if mode == "absent":
+                    return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"])
+                index = pd.DatetimeIndex([pd.Timestamp.now(tz="UTC").floor("min")])
+                return pd.DataFrame({"Open": [value], "High": [value], "Low": [value], "Close": [value], "Volume": [1.0]}, index=index)
+            if interval == "1d":
+                mode, daily = _daily_mode()
+                if mode == "closes":
+                    rows = _daily_rows(daily, _step_ms("1d"))
+                    index = pd.to_datetime([r[0] for r in rows], unit="ms", utc=True)
+                    return pd.DataFrame({"Open": daily, "High": daily, "Low": daily, "Close": daily, "Volume": [1.0] * len(daily)}, index=index)
+                if mode == "429":
+                    from yfinance.exceptions import YFRateLimitError
+                    raise YFRateLimitError()
+                if mode == "503":
+                    raise RuntimeError("503 Server Error: Service Unavailable for url: https://stub.invalid/yahoo/chart")
+                if mode != "default":
+                    raise RuntimeError("quote precision stub: yahoo daily history failure")
+            step = _step_ms(interval or "1h")
+            rows = _candles(float(closes.get(getattr(self, "ticker", ""), close)), n_candles, step)
+            index = pd.to_datetime([r[0] for r in rows], unit="ms", utc=True)
+            return pd.DataFrame(
+                {
+                    "Open": [r[1] for r in rows],
+                    "High": [r[2] for r in rows],
+                    "Low": [r[3] for r in rows],
+                    "Close": [r[4] for r in rows],
+                    "Volume": [r[5] for r in rows],
+                },
+                index=index,
+            )
+
+        yfinance.Ticker.history = history
+
+    _patch_on_import({"ccxt": patch_ccxt, "yfinance": patch_yfinance})
+    _install_model_price_controls()
+    sys.stderr.write("quote precision stub active\n")
+    sys.stderr.flush()
+
+
+if _ACTIVE:
+    _install()

@@ -1,0 +1,19 @@
+{
+  "wording_only_tests": [
+    "scheduler/hedge_test.go::TestHedgeOrderSkipReasonBlocksStaleDecisions",
+    "scheduler/portfolio_warning_test.go::TestPortfolioWarningMessageLiveLikeSample",
+    "scheduler/replay_log_test.go::TestReplayLogPathHotReloadRestartRequired",
+    "scheduler/replay_log_test.go::TestReplaySharingValidation",
+    "scheduler/risk_test.go::TestCheckRisk_SharedWalletPoolUsesMarginWithoutFakePeak",
+    "scheduler/shared_wallet_reconcile_cycle_test.go::TestFormatSharedWalletJournalAlerts",
+    "scheduler/ui_structural_test.go::TestUIApplyRegimeGateFlatChecks",
+    "scheduler/ui_structural_test.go::TestUIPaperToLiveFlatChecks",
+    "scheduler/ui_structural_test.go::TestUIStructuralConfirmRejectsModelessPaperToLiveAndIneligibleRegimeGate",
+    "scheduler/update_sh_feature_test.go::TestUpdateShellAllExplicitRootSuppressesSystemd1055",
+    "scheduler/update_sh_feature_test.go::TestUpdateShellAllUnionsSystemdAndGlob1055"
+  ],
+  "refusal_grid_tests": [
+    "shared_scripts/test_no_edge_admission.py::test_every_check_script_refuses_each_no_edge_input_outside_explicit_paper"
+  ],
+  "contract_copy_tests": []
+}
