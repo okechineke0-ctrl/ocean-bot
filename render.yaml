@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: ocean-bot
+    runtime: docker
+    dockerfilePath: ./Dockerfile.render
+    plan: starter
+    healthCheckPath: /health
+    disk:
+      name: go-trader-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: PORT
+        value: "8099"
+      - key: GO_TRADER_STATUS_BIND
+        value: "0.0.0.0"
+      - key: STATUS_AUTH_TOKEN
+        generateValue: true
+      - key: GO_TRADER_INIT_JSON
+        value: '{"assets":["BTC"],"enableSpot":true,"spotStrategies":["chart_pattern"],"spotCapital":1000,"spotDrawdown":10}'
+      - key: DISCORD_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: HYPERLIQUID_SECRET_KEY
+        sync: false
