@@ -1,0 +1,225 @@
+import importlib.util
+import json
+import math
+import os
+import sys
+
+import numpy as np
+import pandas as pd
+import pytest
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_REPO = os.path.abspath(os.path.join(_HERE, "..", ".."))
+_TOOLS = os.path.join(_REPO, "shared_tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+from closed_bar import (
+    TIMESTAMP_KIND_OPEN,
+    declare_frame_cadence,
+)
+from parity_diff import ParityConfig
+from registry_loader import load_registry
+
+NAME = "mass_index_reversal"
+STUDY = os.path.join(_REPO, "backtest", "candidates", "mass_index_reversal_1670", "run_study.py")
+SEED = {"ema_period": 9, "sum_period": 25, "upper_threshold": 27.0, "lower_threshold": 26.5, "trend_period": 50,
+        "slope_span": 5, "confirm_lookback": 5, "max_bulge_age": 50, "recursion_length": 72, "bulge_filter": 1}
+NEED = 148
+CLOSE = [{"name": "tiered_tp_pct", "params": {"tp_tiers": [{"profit_pct": 0.03, "close_fraction": 1.0}]}}]
+EVENT_COLS = ("signal", "mir_valid", "mir_reason", "mir_eval_ts_ms", "mir_range", "mir_ema1", "mir_ema2", "mir_ratio",
+              "mir_mass_index", "mir_prev_mass_index", "mir_trend_sma", "mir_trend_slope", "mir_upper_cross",
+              "mir_lower_cross", "mir_bulge_armed_ts_ms", "mir_bulge_age", "mir_bulge_slope", "mir_bulge_direction",
+              "mir_bulge_completed", "mir_tested_side", "mir_confirmed", "mir_filtered", "mir_close",
+              "mir_confirm_high", "mir_confirm_low")
+UP_AT, DOWN_AT = 205, 217
+
+
+def _reg():
+    return load_registry("futures")
+
+
+def _apply(df, **over):
+    return _reg().apply_strategy(NAME, df, dict(SEED, **over))
+
+
+def _frame(rng, mid, start="2026-01-01", kind=TIMESTAMP_KIND_OPEN):
+    rng = np.asarray(rng, dtype=float)
+    mid = np.asarray(mid, dtype=float)
+    df = pd.DataFrame({"open": mid, "high": mid + rng / 2, "low": mid - rng / 2, "close": mid,
+                       "volume": 100.0}, index=pd.date_range(start, periods=len(mid), freq="1h"))
+    df.index.name = "datetime"
+    return declare_frame_cadence(df, "1h", kind)
+
+
+def _burst(n=420, at=200, width=8, mult=3.0, slope=0.05, extra=()):
+    rng = np.ones(n)
+    rng[at:at + width] = mult
+    for a, w, m in extra:
+        rng[a:a + w] = m
+    mid = 100.0 + slope * np.arange(n)
+    return rng, mid
+
+
+def _walk(n, seed, bursts=True):
+    rs = np.random.default_rng(seed)
+    t = np.arange(n)
+    drift = np.where(((t + 8) // 80) % 2 == 0, 0.6, -0.6)
+    close = 200.0 + np.cumsum(drift + rs.normal(0.0, 0.3, n))
+    open_ = np.concatenate([[close[0]], close[:-1]])
+    span = np.abs(rs.normal(0.0, 0.3, n)) + 0.4
+    if bursts:
+        span = np.where(((t % 80) >= 60) & ((t % 80) < 70), span * 4.0, span)
+    df = pd.DataFrame({"open": open_, "high": np.maximum(open_, close) + span,
+                       "low": np.minimum(open_, close) - span, "close": close,
+                       "volume": rs.uniform(100.0, 1000.0, n)},
+                      index=pd.date_range("2026-01-01", periods=n, freq="1h"))
+    df.index.name = "datetime"
+    return declare_frame_cadence(df, "1h", TIMESTAMP_KIND_OPEN)
+
+
+def _reference(df, params):
+    high = df["high"].to_numpy(dtype=float)
+    low = df["low"].to_numpy(dtype=float)
+    close = df["close"].to_numpy(dtype=float)
+    n = len(df)
+    e, p, length = params["ema_period"], params["sum_period"], params["recursion_length"]
+    trend, span, look, age_max = (params["trend_period"], params["slope_span"], params["confirm_lookback"],
+                                  params["max_bulge_age"])
+    upper, lower = params["upper_threshold"], params["lower_threshold"]
+    need = max(age_max + length + p + 1, age_max + trend + span, look + 1)
+    a = 2.0 / (e + 1.0)
+    ema1 = [math.nan] * n
+    ema2 = [math.nan] * n
+    ratio = [math.nan] * n
+    for x in range(length, n):
+        s1 = high[x - length] - low[x - length]
+        s2 = s1
+        for k in range(1, length + 1):
+            s1 = a * (high[x - length + k] - low[x - length + k]) + (1.0 - a) * s1
+            s2 = a * s1 + (1.0 - a) * s2
+        ema1[x], ema2[x], ratio[x] = s1, s2, s1 / s2
+    mass = [math.nan] * n
+    for x in range(length + p - 1, n):
+        total = ratio[x - p + 1]
+        for j in range(1, p):
+            total = total + ratio[x - p + 1 + j]
+        mass[x] = total
+    sma = [math.nan] * n
+    for x in range(trend - 1, n):
+        total = close[x - trend + 1]
+        for j in range(1, trend):
+            total = total + close[x - trend + 1 + j]
+        sma[x] = total / float(trend)
+    slope = [math.nan] * n
+    for x in range(trend - 1 + span, n):
+        slope[x] = sma[x] - sma[x - span]
+    rows = []
+    state = None
+    for t in range(n):
+        up = t >= 1 and not math.isnan(mass[t - 1]) and mass[t - 1] <= upper < mass[t]
+        down = t >= 1 and not math.isnan(mass[t - 1]) and mass[t - 1] >= lower > mass[t]
+        if state is not None and t - state[0] > age_max:
+            state = None
+        side = 0
+        completed = False
+        if params["bulge_filter"] == 1:
+            if state is not None and down:
+                completed = True
+                side = state[1]
+                state = None
+        elif not math.isnan(slope[t]):
+            side = 1 if slope[t] < 0 else (-1 if slope[t] > 0 else 0)
+        signal = 0
+        if t >= look and side:
+            if side == 1 and close[t] > max(high[t - look:t]):
+                signal = 1
+            if side == -1 and close[t] < min(low[t - look:t]):
+                signal = -1
+        if up:
+            state = (t, 1 if slope[t] < 0 else -1) if slope[t] != 0.0 else None
+        valid = t >= need - 1
+        rows.append({"valid": valid, "signal": signal if valid else 0, "completed": completed and valid,
+                     "ema1": ema1[t], "ema2": ema2[t], "ratio": ratio[t], "mass": mass[t], "up": up, "down": down,
+                     "slope": slope[t]})
+    return rows
+
+
+def _same(a, b):
+    if isinstance(a, str) or isinstance(b, str):
+        return a == b
+    a, b = float(a), float(b)
+    return (math.isnan(a) and math.isnan(b)) or a == b
+
+
+def _short_entry_mid(slope=0.05):
+    rng, mid = _burst(slope=slope)
+    mid = mid.copy()
+    mid[DOWN_AT:] = mid[DOWN_AT:] - 5.0 * np.sign(slope)
+    return rng, mid
+
+
+def _with_index(df, idx):
+    out = df.copy()
+    out.index = pd.DatetimeIndex(idx, name="datetime")
+    out.attrs = dict(df.attrs)
+    return out
+
+
+def _set(df, pos, col, value):
+    out = df.copy()
+    out.attrs = dict(df.attrs)
+    out.iloc[pos, out.columns.get_loc(col)] = value
+    return out
+
+
+def _check_defects_outside_the_required_window_never_change_the_decision():
+    clean = _frame(*_short_entry_mid())
+    base = _apply(clean)
+    first = DOWN_AT - NEED + 1
+    for pos in (0, 10, first - 1):
+        out = _apply(_set(clean, pos, "close", np.nan))
+        for col in EVENT_COLS:
+            assert _same(out[col].iloc[DOWN_AT], base[col].iloc[DOWN_AT]), (pos, col)
+    gap = _with_index(clean, list(clean.index[:first]) + list(clean.index[first:] + pd.Timedelta(hours=3)))
+    out = _apply(gap)
+    assert out["mir_valid"].iloc[DOWN_AT] == 1.0 and int(out["signal"].iloc[DOWN_AT]) == -1
+    edge = _with_index(clean, list(clean.index[:first + 1]) + list(clean.index[first + 1:] + pd.Timedelta(hours=3)))
+    assert _apply(edge)["mir_reason"].iloc[DOWN_AT] == "cadence_gap"
+
+
+def _cfg(**kw):
+    base = dict(strategy_name=NAME, params=dict(SEED), registry="futures", platform="hyperliquid", symbol="BTC",
+                timeframe="1h", close_refs=json.loads(json.dumps(CLOSE)), direction="both",
+                stop_kwargs={"stop_loss_atr_mult": 1.0}, comparison_mode="strict")
+    base.update(kw)
+    return ParityConfig(**base)
+
+
+def _study():
+    spec = importlib.util.spec_from_file_location("_mir_1670_study", STUDY)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_study_reference_audit_and_verdict_rules():
+    study = _study()
+    df = _frame(*_short_entry_mid())
+    ref = study.reference_decision(df, DOWN_AT, SEED)
+    out = _apply(df)
+    assert ref["signal"] == -1 and ref["arm"] == UP_AT and ref["completed"]
+    assert ref["mass_index"] == pytest.approx(out["mir_mass_index"].iloc[DOWN_AT], rel=1e-12)
+    proto = json.load(open(os.path.join(os.path.dirname(STUDY), "protocol.json")))
+    assert proto["seed_params"] == SEED and proto["required_history_bars"] == NEED
+    assert study.check_grid(proto)["all_valid"]
+    assert len(study.neighbors(SEED)) == 10
+    assert study.stability_gate([{"unscorable": [], "net_pnl_usd": 1.0}] * 7
+                                + [{"unscorable": [], "net_pnl_usd": -1.0}] * 3)["ok"] is True
+    assert study.stability_gate([{"unscorable": [], "net_pnl_usd": 1.0}] * 6
+                                + [{"unscorable": [], "net_pnl_usd": -1.0}] * 4)["ok"] is False
+    assert study.stability_gate([{"unscorable": [], "net_pnl_usd": 1.0}] * 6
+                                + [{"unscorable": ["x"], "net_pnl_usd": 0.0}] * 4)["ok"] is None
+    assert study.concentration([10.0, 10.0, -3.0])["ok"] is True
+    assert study.concentration([30.0, 10.0, 5.0])["ok"] is False
+    assert study.concentration([-1.0])["ok"] is False

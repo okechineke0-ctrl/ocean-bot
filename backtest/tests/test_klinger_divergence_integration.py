@@ -1,0 +1,383 @@
+import contextlib
+import os
+import sys
+
+import numpy as np
+import pandas as pd
+import pytest
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_REPO = os.path.abspath(os.path.join(_HERE, "..", ".."))
+_TOOLS = os.path.join(_REPO, "shared_tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import offline_manifest as om
+from atr import ensure_atr_indicator
+from backtester import Backtester
+from close_registry_loader import evaluate as close_evaluate
+from closed_bar import (
+    FRAME_DECISION_TIME_ATTR,
+    FRAME_RECEIVED_ORDER_DEFECTS_ATTR,
+    TIMESTAMP_KIND_OPEN,
+    declare_frame_cadence,
+)
+from parity_diff import ParityConfig
+from registry_loader import load_registry
+from strategy_composition import evaluate_open_close, finalize_decision
+
+NAME = "klinger_divergence"
+MANIFEST = os.path.join(_REPO, "backtest", "candidates", "klinger_divergence_1662_manifest.json")
+SEED = os.path.join(_REPO, "backtest", "candidates", "klinger_divergence_1662", "candidate_seed.json")
+CLOSE = [{"name": "tiered_tp_pct", "params": {"tp_tiers": [{"profit_pct": 0.02, "close_fraction": 1.0}]}}]
+INPUT_COLUMNS = ["open", "high", "low", "close", "volume"]
+FOUR_H = 14_400_000
+DEFAULTS = {"fast_period": 34, "slow_period": 55, "signal_period": 13, "replay_bars": 112, "left_span": 3,
+            "right_span": 3, "min_separation": 5, "max_separation": 40, "setup_expiry": 12,
+            "divergence_test": True}
+FAST = dict(DEFAULTS, fast_period=5, slow_period=13, signal_period=5, replay_bars=40, left_span=2,
+            right_span=2, min_separation=3, max_separation=20, setup_expiry=8)
+def _support(p):
+    return p["replay_bars"] + p["left_span"] + p["max_separation"] + p["right_span"] + p["setup_expiry"] + 2
+
+
+def _reg():
+    return load_registry("futures")
+
+
+@contextlib.contextmanager
+def _case(label):
+    try:
+        yield
+    except AssertionError as exc:
+        raise AssertionError(f"case {label}: {exc}") from exc
+    except pytest.fail.Exception as exc:
+        pytest.fail(f"case {label}: {exc}")
+    except Exception as exc:
+        exc.add_note(f"case {label}")
+        raise
+
+
+def _apply(df, params=None):
+    return _reg().apply_strategy(NAME, df, params)
+
+
+def _frame(open_, high, low, close, volume, start="2026-01-01"):
+    df = pd.DataFrame({"open": open_, "high": high, "low": low, "close": close, "volume": volume})
+    df.index = pd.date_range(start, periods=len(df), freq="4h")
+    return declare_frame_cadence(df, "4h", TIMESTAMP_KIND_OPEN)
+
+
+def _walk(n, seed, start=100.0, sigma=0.02, tick=None):
+    rng = np.random.default_rng(seed)
+    close = start * np.exp(np.cumsum(rng.normal(0.0, sigma, n)))
+    open_ = np.concatenate([[start], close[:-1]])
+    high = np.maximum(open_, close) * (1.0 + rng.uniform(0.001, 0.01, n))
+    low = np.minimum(open_, close) * (1.0 - rng.uniform(0.001, 0.01, n))
+    if tick:
+        open_, close = np.round(open_ / tick) * tick, np.round(close / tick) * tick
+        high = np.maximum(np.ceil(high / tick) * tick, np.maximum(open_, close))
+        low = np.minimum(np.floor(low / tick) * tick, np.minimum(open_, close))
+    volume = rng.uniform(100.0, 1000.0, n)
+    return _frame(open_, high, low, close, volume)
+
+
+def ref_endpoint(h, l, c, v, t, p):
+    L = p["replay_bars"]
+    af, asl, ag = 2.0 / (p["fast_period"] + 1), 2.0 / (p["slow_period"] + 1), 2.0 / (p["signal_period"] + 1)
+    trend = -1.0
+    dm = float(h[t - L] - l[t - L])
+    cm = dm
+    zero = not cm > 0
+    vf = float(v[t - L]) * 2.0 * ((dm / cm if cm > 0 else 0.0) - 1.0) * trend * 100.0
+    fe = se = vf
+    osc = fe - se
+    sig = osc
+    for j in range(t - L + 1, t + 1):
+        nt = 1.0 if (h[j] + l[j]) + c[j] > (h[j - 1] + l[j - 1]) + c[j - 1] else -1.0
+        dm = float(h[j] - l[j])
+        cm = cm + dm if nt == trend else float(h[j - 1] - l[j - 1]) + dm
+        trend = nt
+        if not cm > 0:
+            zero = True
+        vf = float(v[j]) * 2.0 * ((dm / cm if cm > 0 else 0.0) - 1.0) * trend * 100.0
+        fe = af * vf + (1.0 - af) * fe
+        se = asl * vf + (1.0 - asl) * se
+        osc = fe - se
+        sig = ag * osc + (1.0 - ag) * sig
+    return {"trend": trend, "dm": dm, "cm": cm, "vf": vf, "fast": fe, "slow": se, "osc": osc, "sig": sig,
+            "zero": zero}
+
+
+def _strict(values, q, left, right, lows):
+    centre = values[q]
+    others = list(values[q - left:q]) + list(values[q + 1:q + right + 1])
+    return all(centre < x for x in others) if lows else all(centre > x for x in others)
+
+
+def ref_pivots(df, p):
+    h, l = df["high"].to_numpy(), df["low"].to_numpy()
+    left, right = p["left_span"], p["right_span"]
+    return {side: [q for q in range(left, len(df) - right) if _strict(values, q, left, right, lows)]
+            for side, values, lows in (("long", l, True), ("short", h, False))}
+
+
+def ref_signal(df, k, p, osc, sig, all_pivots):
+    h, l = df["high"].to_numpy(), df["low"].to_numpy()
+    right = p["right_span"]
+    emits = {}
+    for side, values, lows, want in (("long", l, True, 1), ("short", h, False, -1)):
+        pivots = [q for q in all_pivots[side] if q + right <= k]
+        emits[side] = False
+        if not pivots:
+            continue
+        q = pivots[-1]
+        c = q + right
+        if k == c or k - c > p["setup_expiry"]:
+            continue
+        cands = [x for x in pivots if q - p["max_separation"] <= x <= q - p["min_separation"]]
+        if not cands:
+            continue
+        pv = max(cands)
+        if p["divergence_test"]:
+            ok = (values[q] < values[pv] and osc[q] > osc[pv]) if lows else (values[q] > values[pv] and osc[q] < osc[pv])
+            if not ok:
+                continue
+        first = None
+        for e in range(c + 1, k + 1):
+            up = osc[e - 1] <= sig[e - 1] and osc[e] > sig[e]
+            down = osc[e - 1] >= sig[e - 1] and osc[e] < sig[e]
+            if (up and want == 1) or (down and want == -1):
+                first = e
+                break
+        emits[side] = first == k
+    if emits["long"] and not emits["short"]:
+        return 1
+    if emits["short"] and not emits["long"]:
+        return -1
+    return 0
+
+
+def _values_and_decisions_match_an_independent_reference(params):
+    df = _walk(560, 7, tick=0.05)
+    out = _apply(df, params)
+    h, l, c, v = (df[k].to_numpy() for k in ("high", "low", "close", "volume"))
+    L = params["replay_bars"]
+    S = _support(params)
+    osc = np.full(len(df), np.nan)
+    sig = np.full(len(df), np.nan)
+    for t in range(L, len(df)):
+        ref = ref_endpoint(h, l, c, v, t, params)
+        row = out.iloc[t]
+        assert row["klinger_endpoint_valid"] == (0.0 if ref["zero"] else 1.0)
+        if ref["zero"]:
+            continue
+        for key, col in (("trend", "trend"), ("dm", "dm"), ("cm", "cm"), ("vf", "volume_force"),
+                         ("fast", "fast_ema"), ("slow", "slow_ema"), ("osc", "oscillator"),
+                         ("sig", "signal_line")):
+            assert row[f"klinger_{col}"] == ref[key], (t, key)
+        osc[t], sig[t] = ref["osc"], ref["sig"]
+    assert (out["klinger_reason"].iloc[:S - 1] == "insufficient_history").all()
+    seen = set()
+    pivots = ref_pivots(df, params)
+    for k in range(S - 1, len(df)):
+        if out["klinger_valid"].iloc[k] != 1.0:
+            continue
+        want = ref_signal(df, k, params, osc, sig, pivots)
+        assert int(out["signal"].iloc[k]) == want, k
+        seen.add(want)
+    if params in (DEFAULTS, FAST):
+        assert seen == {-1, 0, 1}
+
+
+def _holds_at_end(df, params, reason):
+    before = df.copy()
+    out = _apply(df, params)
+    pd.testing.assert_frame_equal(df, before)
+    for col in df.columns:
+        pd.testing.assert_series_equal(out[col], before[col])
+    assert int(out["signal"].iloc[-1]) == 0
+    assert out["klinger_valid"].iloc[-1] == 0.0
+    assert out["klinger_reason"].iloc[-1] == reason, out["klinger_reason"].iloc[-1]
+    return out
+
+
+def _with_index(df, idx):
+    out = df.set_axis(pd.DatetimeIndex(idx))
+    out.attrs = dict(df.attrs)
+    return out
+
+
+def _shift_index(df, pos, delta):
+    idx = list(df.index)
+    idx[pos] = idx[pos] + delta
+    return _with_index(df, idx)
+
+
+def _no_cadence(df):
+    out = df.copy()
+    out.attrs = {}
+    return out
+
+
+INVALID_ENTRY_DATA = [
+    (lambda df: df.drop(columns=["volume"]), "missing_columns"),
+    (_no_cadence, "missing_cadence"),
+    (lambda df: df.reset_index(drop=True), "missing_timestamps"),
+    (lambda df: _with_index(df, list(df.index[:-1]) + [pd.NaT]), "missing_timestamps"),
+    (lambda df: df.assign(high=np.r_[df["high"].to_numpy()[:-1], np.nan]), "nonfinite_input"),
+    (lambda df: df.assign(volume=np.r_[df["volume"].to_numpy()[:-1], np.inf]), "nonfinite_input"),
+    (lambda df: df.assign(volume=np.r_[df["volume"].to_numpy()[:-1], np.nan]), "nonfinite_input"),
+    (lambda df: df.assign(low=np.r_[df["low"].to_numpy()[:-1], 0.0]), "nonpositive_price"),
+    (lambda df: df.assign(close=np.r_[df["close"].to_numpy()[:-1], -1.0]), "nonpositive_price"),
+    (lambda df: df.assign(open=np.r_[df["open"].to_numpy()[:-1], df["high"].iloc[-1] * 2]), "invalid_candle_geometry"),
+    (lambda df: df.assign(high=np.r_[df["high"].to_numpy()[:-1], df["low"].iloc[-1] / 2]), "invalid_candle_geometry"),
+    (lambda df: df.assign(volume=np.r_[df["volume"].to_numpy()[:-1], -1.0]), "negative_volume"),
+    (lambda df: _with_index(df, list(df.index[:-1]) + [df.index[-2]]), "timestamp_order"),
+    (lambda df: _with_index(df, list(df.index[:-2]) + [df.index[-1], df.index[-2]]), "timestamp_order"),
+    (lambda df: _shift_index(df, len(df) - 1, pd.Timedelta(hours=4)), "cadence_gap"),
+    (lambda df: _shift_index(df, len(df) - 150, pd.Timedelta(hours=1)), "cadence_gap"),
+    (lambda df: df.iloc[-(_support(DEFAULTS) - 1):], "insufficient_history"),
+]
+
+
+def _received_out_of_order_rows_hold_only_inside_their_span():
+    df = _walk(800, 5)
+    clean = _apply(df, DEFAULTS)
+    S = _support(DEFAULTS)
+    marked = df.copy()
+    bad = 300
+    marked.attrs[FRAME_RECEIVED_ORDER_DEFECTS_ATTR] = [int(df.index[bad].value // 1_000_000)]
+    out = _apply(marked, DEFAULTS)
+    assert (out["klinger_reason"].iloc[bad:bad + S] == "timestamp_order").all()
+    assert (out["signal"].iloc[bad:bad + S] == 0).all()
+    pd.testing.assert_frame_equal(out.iloc[:bad], clean.iloc[:bad])
+    pd.testing.assert_frame_equal(out.iloc[bad + S:], clean.iloc[bad + S:])
+
+
+def _frozen(key, bars):
+    manifest = om.load_manifest(MANIFEST)
+    candles = om.load_candles(om.dataset_by_key(manifest, key))
+    frame = candles[INPUT_COLUMNS].iloc[-bars:].copy()
+    return declare_frame_cadence(frame, "4h", TIMESTAMP_KIND_OPEN)
+
+
+def _runtime(df, kind, cutoff=None, boundary=None):
+    out = df.copy()
+    declare_frame_cadence(out, "4h", kind)
+    out.attrs[FRAME_DECISION_TIME_ATTR] = {} if cutoff is None else {"cutoff_ms": cutoff, "boundary_ms": boundary}
+    return out
+
+
+def _first(out, side):
+    rows = np.flatnonzero(out["signal"].to_numpy() == side)
+    assert len(rows)
+    return int(rows[0])
+
+
+def _composer(df, params, side="", position_ctx=None, closes=("tiered_tp_pct",), open_name=NAME):
+    reg = _reg()
+    evaluation = evaluate_open_close(
+        reg.apply_strategy, reg.get_strategy, df, open_name, open_name, list(closes), side, params=params,
+        position_ctx=position_ctx, close_evaluate=close_evaluate,
+        close_params_by_name={"tiered_tp_pct": CLOSE[0]["params"]} if "tiered_tp_pct" in closes else None)
+    return evaluation, finalize_decision(evaluation, side)
+
+
+def _entry_frame(side):
+    base = _walk(1500, 11)
+    i = _first(_apply(base, DEFAULTS), 1 if side == "long" else -1)
+    return base.iloc[:i + 1].copy()
+
+
+def test_composer_emits_both_directions_holds_entries_while_open_and_closes_on_its_own_opposite_entry():
+    long_frame = _entry_frame("long")
+    short_frame = _entry_frame("short")
+    with _case("test_composer_emits_both_directions_and_holds_entries_while_a_position_is_open"):
+        _composer_emits_both_directions_and_holds_entries_while_a_position_is_open(long_frame, short_frame)
+    with _case("test_close_fallback_on_the_candidate_closes_on_its_own_opposite_entry"):
+        _close_fallback_on_the_candidate_closes_on_its_own_opposite_entry(short_frame.copy())
+
+
+def _composer_emits_both_directions_and_holds_entries_while_a_position_is_open(long_frame, short_frame):
+    _, flat_long = _composer(long_frame.copy(), DEFAULTS)
+    _, flat_short = _composer(short_frame.copy(), DEFAULTS)
+    assert (flat_long["open_action"], flat_long["signal"]) == ("long", 1)
+    assert (flat_short["open_action"], flat_short["signal"]) == ("short", -1)
+    for frame in (long_frame.copy(), short_frame.copy()):
+        mark = float(frame["close"].iloc[-1])
+        for side in ("long", "short"):
+            ctx = {"side": side, "avg_cost": mark, "entry_atr": 50.0, "current_quantity": 1.0,
+                   "initial_quantity": 1.0}
+            _, held = _composer(frame, DEFAULTS, side, ctx)
+            assert held["signal"] == 0 and held["close_fraction"] == 0.0
+
+
+def _close_fallback_on_the_candidate_closes_on_its_own_opposite_entry(frame):
+    mark = float(frame["close"].iloc[-1])
+    ctx = {"side": "long", "avg_cost": mark, "entry_atr": 50.0, "current_quantity": 1.0, "initial_quantity": 1.0}
+    _, decision = _composer(frame, DEFAULTS, "long", ctx, closes=(NAME,))
+    assert decision["close_strategy"] == NAME and decision["close_fraction"] == 1.0 and decision["signal"] == -1
+
+
+def _bt(params, **kw):
+    base = dict(initial_capital=1000.0, platform="hyperliquid", open_strategy={"name": NAME, "params": params},
+                close_strategies=CLOSE, stop_loss_atr_mult=1.0, direction="both")
+    base.update(kw)
+    return Backtester(**base)
+
+
+def test_simulator_fills_next_open_both_arms_and_keeps_closing_after_entry_inputs_fail():
+    df = _walk(3000, 5)
+    sig = ensure_atr_indicator(_apply(df, FAST))
+    with _case("test_simulator_fills_next_open_with_explicit_exits_and_no_reversal_or_scale_in"):
+        _simulator_fills_next_open_with_explicit_exits_and_no_reversal_or_scale_in(df, sig.copy())
+    with _case("test_simulator_long_only_arm_never_opens_shorts"):
+        _simulator_long_only_arm_never_opens_shorts(sig.copy())
+    with _case("test_simulator_keeps_closing_and_stopping_after_entry_inputs_fail"):
+        _simulator_keeps_closing_and_stopping_after_entry_inputs_fail(df, sig.copy())
+
+
+def _simulator_fills_next_open_with_explicit_exits_and_no_reversal_or_scale_in(df, sig):
+    res = _bt(FAST).run(sig, strategy_name=NAME, symbol="BTC/USDT", timeframe="4h", save=False)
+    trades = res["trades"]
+    assert {t["side"] for t in trades} == {"long", "short"}
+    reasons = {t["exit_reason"].split(":")[0] for t in trades}
+    assert reasons <= {"sl", "tiered_tp_pct", "end_of_data"} and "tiered_tp_pct" in reasons and "sl" in reasons
+    spans = []
+    for t in trades:
+        entry = pd.Timestamp(t["entry_date"])
+        pos = sig.index.get_loc(entry)
+        assert int(sig["signal"].iloc[pos - 1]) == (1 if t["side"] == "long" else -1)
+        assert t["entry_price"] == pytest.approx(df["open"].iloc[pos], rel=0.01)
+        spans.append((entry, pd.Timestamp(t["exit_date"])))
+    spans.sort()
+    for (_, prev_exit), (next_entry, _) in zip(spans, spans[1:]):
+        assert next_entry >= prev_exit
+
+
+def _simulator_long_only_arm_never_opens_shorts(sig):
+    res = _bt(FAST, direction="long").run(sig, strategy_name=NAME, symbol="BTC/USDT", timeframe="4h", save=False)
+    assert res["trades"] and {t["side"] for t in res["trades"]} == {"long"}
+
+
+def _simulator_keeps_closing_and_stopping_after_entry_inputs_fail(df, sig):
+    first = next(int(i) for i in np.flatnonzero(sig["signal"].to_numpy() != 0)
+                 if i > 300 and np.isfinite(sig["atr"].iloc[i]))
+    corrupt = df.copy()
+    corrupt.iloc[first + 1:, corrupt.columns.get_loc("volume")] = np.nan
+    bad = ensure_atr_indicator(_apply(corrupt, FAST))
+    assert (bad["signal"].iloc[:first + 1] == sig["signal"].iloc[:first + 1]).all()
+    assert (bad["signal"].iloc[first + 1:] == 0).all()
+    res = _bt(FAST).run(bad, strategy_name=NAME, symbol="BTC/USDT", timeframe="4h", save=False)
+    last_entry = max(pd.Timestamp(t["entry_date"]) for t in res["trades"])
+    assert last_entry == bad.index[first + 1]
+    final = [t for t in res["trades"] if pd.Timestamp(t["entry_date"]) == last_entry]
+    assert {t["exit_reason"].split(":")[0] for t in final} <= {"sl", "tiered_tp_pct"}
+
+
+def _cfg(params, **kw):
+    base = dict(strategy_name=NAME, params=params, registry="futures", platform="hyperliquid",
+                symbol="BTC", timeframe="4h")
+    base.update(kw)
+    return ParityConfig(**base)

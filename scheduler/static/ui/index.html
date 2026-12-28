@@ -1,0 +1,577 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>go-trader dashboard</title>
+    <script>
+      (function () {
+        try {
+          if (window.localStorage.getItem("goTraderDarkMode") === "1") {
+            document.documentElement.classList.add("dark");
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="/dashboard/styles.css">
+  </head>
+  <body>
+    <div class="shell">
+      <aside id="app-sidebar" class="sidebar" tabindex="-1">
+        <div class="brand">
+          <div class="brand-mark">gt</div>
+          <div>
+            <h1>go-trader</h1>
+            <p id="strategy-count">Loading</p>
+          </div>
+        </div>
+        <label class="search-wrap">
+          <span>Search</span>
+          <input id="strategy-search" type="search" autocomplete="off" placeholder="Strategy or symbol">
+        </label>
+        <nav id="strategy-list" class="strategy-list" aria-label="Strategies"></nav>
+        <nav class="sidebar-links" aria-label="Tools">
+          <a href="/tuning">Tuning</a>
+          <a href="/reports">Reports</a>
+        </nav>
+      </aside>
+
+      <main class="workspace">
+        <header class="topbar">
+          <div class="topbar-start">
+            <button
+              id="sidebar-toggle"
+              class="icon-button sidebar-toggle"
+              type="button"
+              title="Menu"
+              aria-label="Open menu"
+              aria-expanded="false"
+              aria-controls="app-sidebar"
+            >
+              <span class="sidebar-toggle-icon" aria-hidden="true"></span>
+            </button>
+            <div class="topbar-heading">
+              <div class="topbar-title-row">
+                <h2 id="active-title">Dashboard</h2>
+                <span id="regime-badge" class="regime-badge" hidden></span>
+                <span id="paused-badge" class="regime-badge regime-badge--paused" hidden title="Strategy paused — position-increasing signals held; closes and SL/TP management still run">⏸ paused</span>
+                <span id="divergence-badge" class="regime-badge regime-badge--divergence" hidden title="Regime window divergence active"></span>
+              </div>
+              <p id="active-subtitle">Select a strategy</p>
+            </div>
+          </div>
+          <div class="toolbar">
+            <select id="partition-select" aria-label="Partition" title="Live, paper or a folded paper source" hidden></select>
+            <button id="view-mode-button" class="view-mode-button" type="button" aria-pressed="false">Detail</button>
+            <button id="dark-mode-toggle" class="icon-button" type="button" title="Dark mode" aria-label="Toggle dark mode" aria-pressed="false">
+              <span id="dark-mode-icon" aria-hidden="true">☾</span>
+            </button>
+            <button id="refresh-button" class="icon-button" type="button" title="Refresh" aria-label="Refresh">
+              <span aria-hidden="true">R</span>
+            </button>
+            <select id="refresh-interval" aria-label="Refresh interval">
+              <option value="5000">5s</option>
+              <option value="15000">15s</option>
+              <option value="30000">30s</option>
+              <option value="0">Off</option>
+            </select>
+          </div>
+        </header>
+
+        <form id="auth-panel" class="auth-panel" hidden>
+          <label>
+            <span>Status token</span>
+            <input id="auth-token" type="password" autocomplete="current-password" placeholder="Status token">
+          </label>
+          <p id="auth-message" class="auth-message" role="status"></p>
+          <button type="submit">Save</button>
+        </form>
+
+        <div id="dashboard-message" class="dashboard-message" role="status" aria-live="polite" hidden>
+          <ul id="dashboard-message-list" class="dashboard-message-list"></ul>
+          <button id="dashboard-message-dismiss" type="button" class="tuner-button secondary">Dismiss</button>
+        </div>
+
+        <section class="content">
+          <div id="overview-panel" class="overview-panel" hidden>
+            <div class="overview-filter" role="group" aria-label="Mode filter">
+              <button type="button" class="mode-filter-button active" data-mode="all" aria-pressed="true">All</button>
+              <button type="button" class="mode-filter-button" data-mode="paper" aria-pressed="false">Paper</button>
+              <button type="button" class="mode-filter-button" data-mode="live" aria-pressed="false">Live</button>
+            </div>
+            <table class="overview-table">
+              <thead>
+                <tr>
+                  <th scope="col"><button type="button" class="sort-button" data-key="id">ID</button></th>
+                  <th scope="col"><button type="button" class="sort-button" data-key="platform">Platform</button></th>
+                  <th scope="col"><button type="button" class="sort-button" data-key="symbol">Symbol</button></th>
+                  <th scope="col"><button type="button" class="sort-button" data-key="mode">Mode</button></th>
+                  <th scope="col"><button type="button" class="sort-button" data-key="trade_count">Trades</button></th>
+                  <th scope="col"><button type="button" class="sort-button" data-key="pnl">PnL</button></th>
+                  <th scope="col"><button type="button" class="sort-button" data-key="pnl_pct">PnL %</button></th>
+                  <th scope="col"><button type="button" class="sort-button" data-key="win_rate">Win Rate</button></th>
+                  <th scope="col"><button type="button" class="sort-button" data-key="sharpe">Sharpe</button></th>
+                  <th scope="col"><button type="button" class="sort-button" data-key="regime">Regime</button></th>
+                  <th scope="col"><button type="button" class="sort-button" data-key="direction">Direction</button></th>
+                  <th scope="col"><button type="button" class="sort-button" data-key="close_strategy">Close</button></th>
+                </tr>
+              </thead>
+              <tbody id="overview-body"></tbody>
+            </table>
+            <div class="ops-panels">
+              <div class="ops-panel ops-panel--wide">
+                <h3>Leaderboard</h3>
+                <div class="ops-table-scroll">
+                  <table class="ops-table">
+                    <thead>
+                      <tr><th>#</th><th>ID</th><th>PnL %</th><th>PnL $</th><th>#T</th><th>W/L</th><th>Value</th></tr>
+                    </thead>
+                    <tbody id="leaderboard-body"></tbody>
+                  </table>
+                </div>
+                <p id="leaderboard-empty" class="panel-muted" hidden>No strategies to rank</p>
+              </div>
+              <div class="ops-panel ops-panel--wide">
+                <h3>Trade diagnostics</h3>
+                <div class="ops-table-scroll">
+                  <table class="ops-table">
+                    <thead>
+                      <tr><th>Closed</th><th>Strategy</th><th>Symbol</th><th>Side</th><th>Net PnL</th><th>MFE %</th><th>MAE %</th><th>Capture</th><th>Status</th></tr>
+                    </thead>
+                    <tbody id="diagnostics-body"></tbody>
+                  </table>
+                </div>
+                <p id="diagnostics-empty" class="panel-muted" hidden>No diagnostics rows yet</p>
+              </div>
+              <div class="ops-panel ops-panel--wide">
+                <h3>Trade attribution</h3>
+                <div class="panel-row">
+                  <label>Group by
+                    <select id="attribution-group" aria-label="Attribution grouping">
+                      <option value="strategy">Strategy</option>
+                      <option value="exit_reason">Exit reason</option>
+                      <option value="regime">Entry regime</option>
+                      <option value="entry_style">Entry style</option>
+                    </select>
+                  </label>
+                  <label>Period
+                    <select id="attribution-period" aria-label="Attribution period">
+                      <option value="all">All closed trades</option>
+                      <option value="7">Last 7 days</option>
+                      <option value="30">Last 30 days</option>
+                      <option value="90">Last 90 days</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="ops-table-scroll">
+                  <table class="ops-table">
+                    <thead>
+                      <tr><th>Group</th><th>Positions</th><th>W/L/BE</th><th>Net</th><th>Expectancy</th><th>Entry</th><th>Exit</th><th>Slippage</th><th>Fees</th><th>Funding</th><th>Unsplit</th><th>Sample</th></tr>
+                    </thead>
+                    <tbody id="attribution-body"></tbody>
+                  </table>
+                </div>
+                <p id="attribution-summary" class="panel-muted"></p>
+                <p id="attribution-empty" class="panel-muted" hidden>No closed positions to attribute yet</p>
+              </div>
+              <div class="ops-panel ops-panel--wide" id="edge-check-panel">
+                <h3>Edge check</h3>
+                <div class="panel-row">
+                  <label>Threshold
+                    <select id="edge-threshold" aria-label="Edge check threshold">
+                      <option value="0">0 bps</option>
+                      <option value="10">10 bps</option>
+                      <option value="25">25 bps</option>
+                      <option value="50">50 bps</option>
+                    </select>
+                  </label>
+                  <label>Period
+                    <select id="edge-period" aria-label="Edge check period">
+                      <option value="all">All closed trades</option>
+                      <option value="30">Last 30 days</option>
+                      <option value="90">Last 90 days</option>
+                      <option value="180">Last 180 days</option>
+                    </select>
+                  </label>
+                </div>
+                <p class="panel-muted">Read-only. To stop new entries for a strategy, open it and use Pause in its Controls panel; closes keep running.</p>
+                <div class="ops-table-scroll">
+                  <table class="ops-table">
+                    <thead>
+                      <tr><th>Strategy</th><th>Partition</th><th>Verdict</th><th>Mean (bps)</th><th>95% interval</th><th>Positions / days</th><th>Booked net</th><th>Adjusted below / above</th><th>Reasons and coverage</th><th>Status</th></tr>
+                    </thead>
+                    <tbody id="edge-cut-body"></tbody>
+                    <tbody id="edge-other-body"></tbody>
+                  </table>
+                </div>
+                <p id="edge-summary" class="panel-muted"></p>
+                <p id="edge-empty" class="panel-muted" hidden>No strategies to check</p>
+              </div>
+              <div class="ops-panel ops-panel--wide" id="improvement-panel">
+                <h3>Strategy improvement analysis</h3>
+                <p class="panel-muted">Finds each eligible strategy's largest supported loss source, asks a model for at most one change per strategy, and tests the proposals on held-out data. It changes no setting; approval uses the existing apply path.</p>
+                <div class="panel-row">
+                  <button type="button" class="tuner-button primary" id="improvement-analyze" disabled>Analyze strategies</button>
+                </div>
+                <p id="improvement-status" class="panel-muted"></p>
+                <div id="improvement-eligibility"></div>
+                <div id="improvement-history"></div>
+              </div>
+              <div class="ops-panel ops-panel--wide" id="drift-panel">
+                <h3>Backtest drift</h3>
+                <p class="panel-muted">Compares booked ledger events against an offline backtest replay. Read-only: changes no strategy setting or trading state. Strict mode is the default; approximate mode is explicitly marked.</p>
+                <form id="drift-form" class="panel-row drift-controls">
+                  <label>Strategy
+                    <select id="drift-strategy-select" aria-label="Drift strategy">
+                      <option value="">All in partition</option>
+                    </select>
+                  </label>
+                  <label>Mode
+                    <select id="drift-mode" aria-label="Drift comparison mode">
+                      <option value="strict">Strict</option>
+                      <option value="approximate">Approximate</option>
+                    </select>
+                  </label>
+                  <label>Market source
+                    <select id="drift-market-source" aria-label="Drift market source">
+                      <option value="auto">Auto (frozen first)</option>
+                      <option value="frozen">Frozen only</option>
+                      <option value="venue">Venue (budgeted)</option>
+                    </select>
+                  </label>
+                  <label>Interval
+                    <select id="drift-interval-kind" aria-label="Drift interval mode">
+                      <option value="auto">Automatic flat boundary</option>
+                      <option value="explicit">Explicit UTC range</option>
+                    </select>
+                  </label>
+                  <span id="drift-interval-dates" class="drift-interval-dates" hidden>
+                    <label>Start (UTC)
+                      <input id="drift-interval-start" type="text" autocomplete="off" spellcheck="false" placeholder="2026-01-05T00:00:00Z">
+                    </label>
+                    <label>End (UTC)
+                      <input id="drift-interval-end" type="text" autocomplete="off" spellcheck="false" placeholder="2026-01-06T20:00:00Z">
+                    </label>
+                  </span>
+                  <button type="submit" class="tuner-button primary" id="drift-launch-btn" disabled>Run drift check</button>
+                  <button type="button" class="tuner-button secondary" id="drift-cancel-btn" hidden>Cancel run</button>
+                </form>
+                <p id="drift-status" class="panel-muted"></p>
+                <p id="drift-venue-note" class="panel-muted"></p>
+                <p id="drift-message" class="controls-message" hidden></p>
+                <div class="ops-table-scroll">
+                  <table class="ops-table">
+                    <thead>
+                      <tr><th>Run</th><th>Partition</th><th>Mode</th><th>Status</th><th>Strategies</th><th>Created</th></tr>
+                    </thead>
+                    <tbody id="drift-runs-body"></tbody>
+                  </table>
+                </div>
+                <p id="drift-runs-empty" class="panel-muted" hidden>No backtest drift runs yet</p>
+                <div id="drift-results-wrap" hidden>
+                  <h4 id="drift-results-heading">Run results</h4>
+                  <div class="ops-table-scroll">
+                    <table class="ops-table">
+                      <thead>
+                        <tr><th>Strategy</th><th>Verdict</th><th>Net drift (bps)</th><th>Interval</th><th>Market</th><th>Reasons</th><th>Report</th></tr>
+                      </thead>
+                      <tbody id="drift-results-body"></tbody>
+                    </table>
+                  </div>
+                </div>
+                <div id="drift-report-wrap" hidden>
+                  <div class="panel-row">
+                    <h4 id="drift-report-heading">Comparison report</h4>
+                    <button type="button" class="tuner-button secondary" id="drift-report-close">Close report</button>
+                  </div>
+                  <p id="drift-report-meta" class="panel-muted"></p>
+                  <pre id="drift-report-pre" class="drift-report-pre"></pre>
+                </div>
+              </div>
+              <div class="ops-panel">
+                <h3>Cashflow journal</h3>
+                <div id="cashflow-content" class="panel-list"></div>
+              </div>
+              <div class="ops-panel">
+                <h3>Correlation</h3>
+                <div id="correlation-content" class="panel-list"></div>
+              </div>
+              <div class="ops-panel">
+                <h3>Dead strategies</h3>
+                <div id="dead-strategies-content" class="panel-list"></div>
+              </div>
+              <div class="ops-panel">
+                <h3>Close evaluators</h3>
+                <div id="closing-strategies-content" class="panel-list"></div>
+              </div>
+              <div class="ops-panel">
+                <h3>Add strategy</h3>
+                <p class="panel-muted">Created in paper mode; promote later with Paper → Live. Restart-required change.</p>
+                <label class="controls-field">
+                  <span>Strategy</span>
+                  <input id="add-strat-name" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. momentum">
+                </label>
+                <label class="controls-field">
+                  <span>Platform</span>
+                  <select id="add-strat-platform">
+                    <option value="hyperliquid">Hyperliquid (perps)</option>
+                    <option value="binanceus">BinanceUS (spot)</option>
+                  </select>
+                </label>
+                <label class="controls-field">
+                  <span>Asset</span>
+                  <input id="add-strat-asset" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. BTC">
+                </label>
+                <label class="controls-field">
+                  <span>Open params (JSON, research only)</span>
+                  <input id="add-strat-open-params" type="text" autocomplete="off" spellcheck="false" placeholder='e.g. {"calendar_path": "/abs/path.json", "calendar_sha256": "…"}'>
+                </label>
+                <label class="controls-field controls-field--inline">
+                  <input id="add-strat-restart" type="checkbox">
+                  <span>Restart daemon after write</span>
+                </label>
+                <div class="controls-row">
+                  <button id="add-strat-button" type="button" class="tuner-button primary">Add strategy…</button>
+                </div>
+                <p id="add-strat-message" class="controls-message" hidden></p>
+              </div>
+              <div class="ops-panel">
+                <h3>Add quote owner</h3>
+                <p class="panel-muted">Upload a quote_owner JSON file. The owner loads in paper and stays held until a forward paper quote engine exists. Restart-required change.</p>
+                <label class="controls-field">
+                  <span>quote_owner file</span>
+                  <input id="add-quote-file" type="file" accept="application/json,.json">
+                </label>
+                <label class="controls-field controls-field--inline">
+                  <input id="add-quote-restart" type="checkbox">
+                  <span>Restart daemon after write</span>
+                </label>
+                <div class="controls-row">
+                  <button id="add-quote-button" type="button" class="tuner-button primary">Add quote owner…</button>
+                </div>
+                <p id="add-quote-message" class="controls-message" hidden></p>
+              </div>
+            </div>
+          </div>
+          <div id="detail-panel" class="detail-panel">
+            <div class="chart-panel">
+              <div class="chart-source-bar">
+                <label class="chart-source-field" for="chart-timeframe">
+                  <span>Timeframe</span>
+                  <select id="chart-timeframe" disabled></select>
+                </label>
+                <span id="chart-source" class="chart-source"></span>
+                <span id="chart-note" class="chart-note" role="status" hidden></span>
+              </div>
+              <div id="chart-frame" class="chart-frame">
+                <div id="chart-toolbar" class="chart-toolbar" aria-label="Chart display" hidden></div>
+                <div class="chart-wrap">
+                  <div id="chart"></div>
+                  <div id="empty-chart" class="empty-state">No candles yet</div>
+                  <div id="chart-failure" class="chart-failure" role="alert" hidden></div>
+                </div>
+              </div>
+              <p class="chart-attribution">TradingView Lightweight Charts™ · Copyright (с) 2025 TradingView, Inc. <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">https://www.tradingview.com/</a> · <a href="/dashboard/lightweight-charts.NOTICE.txt" target="_blank" rel="noopener noreferrer">Notice</a> · <a href="/dashboard/lightweight-charts.LICENSE.txt" target="_blank" rel="noopener noreferrer">License</a></p>
+              <div id="trade-history" class="trade-history">
+                <h3>Trade history</h3>
+                <div class="trade-history-scroll">
+                  <table class="trade-history-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Time</th>
+                        <th scope="col">Side</th>
+                        <th scope="col">Price</th>
+                        <th scope="col">Qty</th>
+                        <th scope="col">PnL</th>
+                        <th scope="col">Regime</th>
+                        <th scope="col">Details</th>
+                      </tr>
+                    </thead>
+                    <tbody id="trade-history-body"></tbody>
+                  </table>
+                  <p id="trade-history-empty" class="trade-history-empty" hidden>No trades yet</p>
+                </div>
+              </div>
+            </div>
+            <aside class="status-panel">
+              <div class="status-header">
+                <span id="status-dot" class="status-dot"></span>
+                <span id="status-label">Waiting</span>
+              </div>
+              <dl id="status-grid" class="status-grid"></dl>
+              <div class="positions">
+                <h3>Positions</h3>
+                <div id="positions-list"></div>
+              </div>
+              <div class="risk-panel">
+                <h3>Risk</h3>
+                <div id="risk-content" class="panel-list"></div>
+              </div>
+              <div class="regime-store-panel">
+                <h3>Regime windows</h3>
+                <div id="regime-store-content" class="panel-list"></div>
+              </div>
+              <div class="transitions-panel">
+                <h3>Regime transitions</h3>
+                <div id="transitions-content" class="panel-list"></div>
+              </div>
+              <div class="controls-panel">
+                <h3>Controls</h3>
+                <div class="controls-row">
+                  <button id="pause-toggle" type="button" class="tuner-button secondary" hidden>Pause</button>
+                </div>
+                <label class="controls-field">
+                  <span>Ratchet alerts</span>
+                  <select id="ratchet-notify-select">
+                    <option value="inherit">Inherit global</option>
+                    <option value="on">On</option>
+                    <option value="off">Off</option>
+                  </select>
+                </label>
+                <label class="controls-field">
+                  <span>Global ratchet alerts</span>
+                  <select id="global-ratchet-select">
+                    <option value="default">Default (on)</option>
+                    <option value="on">On</option>
+                    <option value="off">Off</option>
+                  </select>
+                </label>
+                <p id="controls-message" class="controls-message" hidden></p>
+              </div>
+              <div class="trade-panel" id="trade-panel" hidden>
+                <h3>Trade actions</h3>
+                <div id="trade-open-form" hidden>
+                  <label class="controls-field">
+                    <span>Side</span>
+                    <select id="trade-open-side">
+                      <option value="">Default</option>
+                      <option value="long">Long</option>
+                      <option value="short">Short</option>
+                    </select>
+                  </label>
+                  <label class="controls-field">
+                    <span>Sizing</span>
+                    <select id="trade-sizing-mode">
+                      <option value="margin">Margin (USD)</option>
+                      <option value="notional">Notional (USD)</option>
+                      <option value="size">Size (coin)</option>
+                    </select>
+                  </label>
+                  <label class="controls-field">
+                    <span>Amount</span>
+                    <input id="trade-sizing-amount" type="number" min="0" step="any" placeholder="Default margin">
+                  </label>
+                  <div class="controls-row">
+                    <button id="trade-open-button" type="button" class="tuner-button primary">Open position</button>
+                    <button id="trade-add-button" type="button" class="tuner-button secondary" hidden>Add to position</button>
+                  </div>
+                </div>
+                <div id="trade-position-form" hidden>
+                  <label class="controls-field">
+                    <span>Close qty (blank = full)</span>
+                    <input id="trade-close-qty" type="number" min="0" step="any" placeholder="Full position">
+                  </label>
+                  <label class="controls-field" id="trade-sl-field">
+                    <span>New SL trigger</span>
+                    <input id="trade-sl-trigger" type="number" min="0" step="any" placeholder="Trigger price">
+                  </label>
+                </div>
+                <div class="controls-row">
+                  <button id="trade-paper-close-all" type="button" class="tuner-button secondary" hidden>Close all paper positions…</button>
+                </div>
+                <p id="trade-message" class="controls-message" hidden></p>
+              </div>
+              <div class="structural-panel" id="structural-panel" hidden>
+                <h3>Structural</h3>
+                <p class="panel-muted">Restart-required changes — each requires a typed confirmation.</p>
+                <label class="controls-field controls-field--inline">
+                  <input id="structural-restart" type="checkbox">
+                  <span>Restart daemon after write</span>
+                </label>
+                <div class="controls-row">
+                  <button id="paper-to-live-button" type="button" class="tuner-button secondary" hidden>Paper → Live…</button>
+                  <button id="apply-regime-gate-button" type="button" class="tuner-button secondary" hidden>Apply regime gate…</button>
+                </div>
+                <div class="controls-row">
+                  <button id="remove-strategy-button" type="button" class="tuner-button danger">Remove strategy…</button>
+                </div>
+                <p id="structural-message" class="controls-message" hidden></p>
+              </div>
+              <section id="tuner-panel" class="tuner-panel" hidden>
+                <div class="tuner-header">
+                  <h3>Strategy tuner</h3>
+                  <span id="tuner-status" class="tuner-status">Live config</span>
+                </div>
+                <p class="tuner-note">Preview signal changes without affecting the running strategy. Gray markers replay the live config over fetched candles — not recorded trade history.</p>
+                <form id="tuner-form" class="tuner-form"></form>
+                <div class="tuner-actions">
+                  <button id="tuner-reset" type="button" class="tuner-button secondary">Reset to live</button>
+                  <button id="tuner-apply" type="button" class="tuner-button primary">Apply</button>
+                </div>
+              </section>
+              <section id="feedback-analysis-panel" class="tuner-panel feedback-analysis-panel" hidden>
+                <div class="tuner-header">
+                  <h3>Trade mark analysis</h3>
+                  <span id="feedback-analysis-status" class="tuner-status"></span>
+                </div>
+                <p class="tuner-note">Suggest-only. An analysis reads the saved preferred entry and exit marks of this strategy. It never changes a setting. A valid parameter grid can start one research run after you confirm it.</p>
+                <div id="feedback-analysis-summary" class="feedback-analysis-summary"></div>
+                <div id="feedback-analysis-list" class="feedback-analysis-list"></div>
+                <p id="feedback-analysis-message" class="controls-message" hidden></p>
+              </section>
+              <section id="strategy-drift-panel" class="tuner-panel" hidden>
+                <div class="tuner-header">
+                  <h3>Backtest drift</h3>
+                  <span id="strategy-drift-status" class="tuner-status"></span>
+                </div>
+                <p id="strategy-drift-summary" class="tuner-note">No backtest drift run recorded for this strategy yet.</p>
+                <div id="strategy-drift-reasons" class="panel-list"></div>
+              </section>
+            </aside>
+          </div>
+        </section>
+      </main>
+    </div>
+    <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
+    <dialog id="tuner-confirm-dialog" class="tuner-dialog">
+      <form method="dialog" class="tuner-dialog-body">
+        <h3>Apply tuned config?</h3>
+        <p id="tuner-confirm-text">This writes changes to the live config file. A restart may be required.</p>
+        <div class="tuner-dialog-actions">
+          <button value="cancel" type="submit" class="tuner-button secondary">Cancel</button>
+          <button id="tuner-confirm-apply" value="apply" type="submit" class="tuner-button primary">Apply</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="feedback-research-dialog" class="tuner-dialog">
+      <form method="dialog" class="tuner-dialog-body">
+        <h3>Start a research run?</h3>
+        <p>Strategy: <strong id="feedback-research-strategy"></strong></p>
+        <p>Parameter grid:</p>
+        <pre id="feedback-research-grid" class="feedback-research-grid"></pre>
+        <p class="tuner-note">This starts one tuning research run with exactly this grid. It changes no setting and applies no result.</p>
+        <div class="tuner-dialog-actions">
+          <button value="cancel" type="submit" class="tuner-button secondary">Cancel</button>
+          <button id="feedback-research-go" value="confirm" type="submit" class="tuner-button primary">Start research</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="trade-confirm-dialog" class="tuner-dialog">
+      <form method="dialog" class="tuner-dialog-body">
+        <h3>Confirm trade action</h3>
+        <p id="trade-confirm-desc"></p>
+        <p class="trade-confirm-hint">Type <strong id="trade-confirm-phrase"></strong> to confirm (expires in <span id="trade-confirm-ttl">60</span>s):</p>
+        <input id="trade-confirm-input" type="text" autocomplete="off" spellcheck="false" placeholder="Confirmation phrase">
+        <div class="tuner-dialog-actions">
+          <button value="cancel" type="submit" class="tuner-button secondary">Cancel</button>
+          <button id="trade-confirm-go" value="confirm" type="submit" class="tuner-button primary" disabled>Confirm</button>
+        </div>
+      </form>
+    </dialog>
+    <script src="/dashboard/lightweight-charts.standalone.production.js"></script>
+    <script src="/dashboard/chart.js"></script>
+    <script src="/dashboard/storage.js"></script>
+    <script src="/dashboard/app.js"></script>
+  </body>
+</html>

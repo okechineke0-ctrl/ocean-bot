@@ -1,0 +1,249 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from optimizer import (
+    _result_metric,
+    close_stack_label,
+    generate_close_stack_grid,
+    walk_forward_optimize,
+)
+
+
+def _trending_ohlc(n: int = 400, seed: int = 7) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    log_returns = rng.normal(loc=0.002, scale=0.015, size=n)
+    closes = [100.0]
+    for r in log_returns:
+        closes.append(closes[-1] * np.exp(r))
+    closes = np.array(closes[1:])
+    opens = closes * (1.0 + rng.normal(loc=0.0, scale=0.002, size=n))
+    highs = np.maximum(opens, closes) * 1.003
+    lows = np.minimum(opens, closes) * 0.997
+    volume = rng.integers(1000, 10000, size=n).astype(float)
+    idx = pd.date_range("2022-01-01", periods=n, freq="D")
+    return pd.DataFrame(
+        {"open": opens, "high": highs, "low": lows,
+         "close": closes, "volume": volume},
+        index=idx,
+    )
+
+
+TIGHT_LADDER = [
+    {"atr_multiple": 0.5, "close_fraction": 0.5},
+    {"atr_multiple": 1.0, "close_fraction": 1.0},
+]
+WIDE_LADDER = [
+    {"atr_multiple": 3.0, "close_fraction": 0.5},
+    {"atr_multiple": 6.0, "close_fraction": 1.0},
+]
+
+
+_GRID_REJECTS_INVALID_SPECS_CASES = [
+        ([{"close": None,
+           "stop_loss_atr_mult": [1.5],
+           "trailing_stop_atr_mult": [2.0]}], "mutually exclusive"),
+        ([{"close": None, "tp_tiers": [TIGHT_LADDER]}], "unknown keys"),
+        ([{"close": {"name": "tiered_tp_atr",
+                     "params": {"tp_tiers": TIGHT_LADDER}}}], "non-empty list"),
+        ([{"close": {"params": {}}}], "needs a 'name'"),
+    ]
+_GRID_REJECTS_INVALID_SPECS_IDS = ["both_stop_owners", "unknown_spec_keys",
+         "non_list_param_candidates", "close_without_name"]
+
+
+def test_grid_rejects_invalid_specs(subtests):
+    for i, (case_id, (specs, match)) in enumerate(zip(_GRID_REJECTS_INVALID_SPECS_IDS, _GRID_REJECTS_INVALID_SPECS_CASES)):
+        with subtests.test(case=case_id, specs=specs, match=match):
+            with pytest.raises(ValueError, match=match):
+                generate_close_stack_grid(specs)
+
+
+def test_result_metric():
+    for case_id, (result, metric, expected) in {
+        "plain_key": ({"sharpe_ratio": 1.5}, "sharpe_ratio", 1.5),
+        "dd_adjusted": ({"total_return_pct": 30.0, "max_drawdown_pct": -15.0},
+                        "dd_adjusted_return", 2.0),
+        "dd_adjusted_zero_drawdown": ({"total_return_pct": 10.0, "max_drawdown_pct": 0.0},
+                                      "dd_adjusted_return", 0.0),
+    }.items():
+        assert _result_metric(result, metric) == pytest.approx(expected), \
+            f"test_result_metric[{case_id}]"
+
+    case = "test_result_metric_dd_adjusted_return_floors_liquidated"
+    blown = _result_metric(
+        {"total_return_pct": -100.0, "max_drawdown_pct": -100.0,
+         "liquidated": True},
+        "dd_adjusted_return")
+    survivor = _result_metric(
+        {"total_return_pct": -60.0, "max_drawdown_pct": -30.0,
+         "liquidated": False},
+        "dd_adjusted_return")
+    assert blown == -100.0, case
+    assert survivor > blown, case
+
+
+def test_joint_sweep_reports_best_close_stack():
+    df = _trending_ohlc()
+    grid = generate_close_stack_grid([
+        {"close": None},
+        {"close": {"name": "tiered_tp_atr",
+                   "params": {"tp_tiers": [TIGHT_LADDER]}}},
+    ])
+    result = walk_forward_optimize(
+        df, "sma_crossover", {"fast_period": [10], "slow_period": [40]},
+        n_splits=2, train_pct=0.7, initial_capital=1000.0, verbose=False,
+        close_stack_grid=grid,
+    )
+    assert "window_results" in result, result
+    assert result["close_stack_grid_size"] == 2
+    labels = {g["label"] for g in grid}
+    for w in result["window_results"]:
+        assert w["best_close_stack"] in labels
+        assert set(w["best_close_stack_spec"]) == {
+            "close_strategies", "stop_loss_atr_mult", "trailing_stop_atr_mult"}
+    assert result["most_common_best_close_stack"] in labels
+
+
+def test_joint_sweep_rejects_fixed_close_kwargs(subtests):
+    df = _trending_ohlc()
+    cases = [
+        ("fixed_close_kwargs", "mutually exclusive", dict(
+            close_stack_grid=generate_close_stack_grid([{"close": None}]),
+            close_strategies=[{"name": "tp_at_pct", "params": {"pct": 0.03}}])),
+        ("invalid_stack", "trailing_tp_ratchet", dict(close_stack_grid=[{
+            "label": "bad ratchet",
+            "close_strategies": [{"name": "trailing_tp_ratchet", "params": {}}],
+            "stop_loss_atr_mult": None,
+            "trailing_stop_atr_mult": None,
+        }])),
+        ("short_universe_with_no_close_stack", "close evaluator", dict(
+            close_stack_grid=generate_close_stack_grid([{"close": None}]),
+            direction="both")),
+    ]
+    for case_id, match, kwargs in cases:
+        with subtests.test(case=case_id):
+            with pytest.raises(ValueError, match=match):
+                walk_forward_optimize(
+                    df, "sma_crossover", {"fast_period": [10], "slow_period": [40]},
+                    n_splits=2, verbose=False, **kwargs,
+                )
+
+
+def test_tiered_tp_atr_actually_fires_in_optimize_path():
+    df = _trending_ohlc(seed=11)
+    grid = generate_close_stack_grid([
+        {"close": None},
+        {"close": {"name": "tiered_tp_atr",
+                   "params": {"tp_tiers": [TIGHT_LADDER]}}},
+    ])
+    param_ranges = {"fast_period": [10], "slow_period": [40]}
+
+    def _oos(close_stack_grid):
+        r = walk_forward_optimize(
+            df, "sma_crossover", param_ranges,
+            n_splits=2, train_pct=0.7, initial_capital=1000.0, verbose=False,
+            close_stack_grid=close_stack_grid,
+        )
+        assert "window_results" in r, r
+        return r
+
+    baseline = _oos([grid[0]])
+    tight_tp = _oos([grid[1]])
+    base_trades = sum(w["test_result"]["total_trades"]
+                      for w in baseline["window_results"])
+    tp_trades = sum(w["test_result"]["total_trades"]
+                    for w in tight_tp["window_results"])
+    assert tp_trades > base_trades, (
+        f"tiered_tp_atr produced the same trade count as baseline "
+        f"({tp_trades} vs {base_trades}) — entry_atr was never stamped")
+
+
+def test_fixed_close_path_unchanged_and_atr_injected():
+    df = _trending_ohlc(seed=11)
+    result = walk_forward_optimize(
+        df, "sma_crossover", {"fast_period": [10], "slow_period": [40]},
+        n_splits=2, train_pct=0.7, initial_capital=1000.0, verbose=False,
+        close_strategies=[{"name": "tiered_tp_atr",
+                           "params": {"tp_tiers": TIGHT_LADDER}}],
+    )
+    assert "window_results" in result, result
+    assert result["close_stack_grid_size"] == 1
+    total_trades = sum(w["test_result"]["total_trades"]
+                       for w in result["window_results"])
+    assert total_trades > 0
+
+
+def test_dd_adjusted_metric_selects_and_reports():
+    df = _trending_ohlc()
+    grid = generate_close_stack_grid([
+        {"close": None, "stop_loss_atr_mult": [None, 2.0]},
+    ])
+    result = walk_forward_optimize(
+        df, "sma_crossover", {"fast_period": [10], "slow_period": [40]},
+        n_splits=2, train_pct=0.7, initial_capital=1000.0, verbose=False,
+        close_stack_grid=grid, optimize_metric="dd_adjusted_return",
+    )
+    assert "window_results" in result, result
+    assert result["optimize_metric"] == "dd_adjusted_return"
+    for w in result["window_results"]:
+        assert np.isfinite(w["train_metric"])
+
+
+def test_joint_sweep_defaults_to_long_universe():
+    df = _trending_ohlc(seed=11)
+    grid = generate_close_stack_grid([
+        {"close": {"name": "tiered_tp_atr",
+                   "params": {"tp_tiers": [WIDE_LADDER]}}},
+    ])
+    result = walk_forward_optimize(
+        df, "sma_crossover", {"fast_period": [10], "slow_period": [40]},
+        n_splits=2, train_pct=0.7, initial_capital=1000.0, verbose=False,
+        close_stack_grid=grid,
+    )
+    assert "window_results" in result, result
+    sides = {t["side"] for w in result["window_results"]
+             for t in w["test_result"]["trades"]}
+    assert sides <= {"long"}, (
+        f"close-stack sweep opened {sides} — sma_crossover's sell signals "
+        f"must not open shorts under the default long entry universe")
+
+
+def test_optimize_rejects_short_direction_even_with_close_refs(subtests):
+    with subtests.test("test_optimize_rejects_short_direction_even_with_close_refs"):
+        df = _trending_ohlc()
+        with pytest.raises(ValueError, match="warmup seeder"):
+            walk_forward_optimize(
+                df, "sma_crossover", {"fast_period": [10], "slow_period": [40]},
+                n_splits=2, verbose=False, direction="short",
+                close_strategies=[{"name": "tiered_tp_atr",
+                                   "params": {"tp_tiers": WIDE_LADDER}}],
+            )
+        grid = generate_close_stack_grid([
+            {"close": {"name": "tiered_tp_atr",
+                       "params": {"tp_tiers": [WIDE_LADDER]}}},
+        ])
+        with pytest.raises(ValueError, match="warmup seeder"):
+            walk_forward_optimize(
+                df, "sma_crossover", {"fast_period": [10], "slow_period": [40]},
+                n_splits=2, verbose=False, direction="short",
+                close_stack_grid=grid,
+            )
+    with subtests.test("test_optimize_rejects_short_direction_with_no_close_ref"):
+        df = _trending_ohlc()
+        with pytest.raises(ValueError, match="warmup seeder"):
+            walk_forward_optimize(
+                df, "sma_crossover", {"fast_period": [10], "slow_period": [40]},
+                n_splits=2, verbose=False, direction="short",
+            )
+
+
+def test_optimize_long_direction_with_no_close_ref_runs():
+    df = _trending_ohlc()
+    result = walk_forward_optimize(
+        df, "sma_crossover", {"fast_period": [10], "slow_period": [40]},
+        n_splits=2, verbose=False, direction="long",
+    )
+    sides = {t["side"] for w in result["window_results"]
+             for t in w["test_result"]["trades"]}
+    assert sides <= {"long"}, sides

@@ -1,0 +1,233 @@
+import copy
+import gzip
+import io
+import json
+import os
+import subprocess
+import sys
+
+import numpy as np
+import pandas as pd
+import pytest
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_REPO = os.path.abspath(os.path.join(_HERE, "..", ".."))
+_TOOLS = os.path.join(_REPO, "shared_tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import macro_event_inputs as mi
+import offline_manifest as om
+from atr import ensure_atr_indicator
+from backtester import Backtester
+from close_registry_loader import evaluate as close_evaluate
+from close_registry_loader import get_strategy as get_close
+from registry_loader import load_registry
+from strategy_composition import (
+    GATE_MODE_LIVE,
+    GATE_MODE_MISSING,
+    GATE_MODE_PAPER,
+    Acknowledgement,
+    GateMode,
+    admit_configured_strategies,
+    evaluate_open_close,
+    finalize_decision,
+)
+
+NAME = "macro_event_breakout"
+H = 3_600_000
+T0 = int(pd.Timestamp("2026-01-05T00:00:00Z").value // 1_000_000)
+N = 160
+EVENT_BAR = 100
+RELEASE = T0 + EVENT_BAR * H
+SEED = {"expected_interval_ms": H, "range_bars": 6, "post_window_bars": 4, "confirm_bars": 1,
+        "max_spread_frac": 0.0005, "max_quote_age_ms": 60_000, "cooldown_bars": 24, "holding_bars": 6,
+        "spread_gate": True}
+SOURCE = {"source_id": "fixture", "publisher": "test", "url": "fixture:macro", "retrieved_ms": T0,
+          "sha256": "0" * 64, "published_ms": None, "note": "integration fixture"}
+QSOURCE = {k: v for k, v in SOURCE.items() if k != "published_ms"}
+COVER = [{"event_type": mi.EVENT_TYPE_FOMC, "start_ms": T0 - 1000 * H, "end_ms": T0 + 1000 * H}]
+RUN_BACKTEST_SNIPPET = (
+    "import json, sys; sys.path[:0] = ['backtest', 'shared_tools']\n"
+    "from run_backtest import run_single_backtest\n"
+    "params = json.loads(sys.argv[1])\n"
+    "out = run_single_backtest('macro_event_breakout', 'BTC/USDT', '1h', '2026-01-05', params=params, "
+    "registry='futures', platform='hyperliquid', funding_mode='off', direction='both', "
+    "close_strategies=[{'name': 'time_stop', 'params': {'max_bars': 6}}], stop_loss_atr_mult=5.0, "
+    "comparison_mode='approximate')\n"
+    "print('RESULT', json.dumps([[t['entry_date'], t['side'], t['exit_reason']] for t in out['trades']]))\n"
+)
+
+
+def _reg():
+    return load_registry("futures")
+
+
+def _utc_local(ms):
+    return pd.Timestamp(ms, unit="ms").strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _event(ms=RELEASE, known=T0 - 200 * H, revision=1, status="scheduled", evidence="fixture", eid=None):
+    return {"event_id": eid or f"fixture/{pd.Timestamp(RELEASE, unit='ms'):%Y-%m-%d}", "event_type": mi.EVENT_TYPE_FOMC,
+            "revision": revision, "status": status, "scheduled_local": _utc_local(ms), "source_timezone": "UTC",
+            "known_ms": known, "publication_evidence": evidence, "source_id": "fixture"}
+
+
+def _calendar(rows, coverage=COVER):
+    doc, stats = mi.import_calendar(rows, [SOURCE], coverage, "fixture", [mi.EVENT_TYPE_FOMC])
+    return doc, stats
+
+
+def _quotes(coin="BTC", spread=0.0001, skip=(), late=(), conflict=(), age_ms=2_000):
+    rows = []
+    for i in range(N + 1):
+        deadline = T0 + i * H
+        if i in skip:
+            continue
+        ev = deadline - age_ms
+        recv = deadline + 5_000 if i in late else ev + 500
+        bid = 100.0
+        rows.append({"event_ms": ev, "recv_ms": recv, "bid": f"{bid:.6f}", "ask": f"{bid * (1 + spread):.6f}",
+                     "source_id": "fixture"})
+        if i in conflict:
+            rows.append({"event_ms": ev, "recv_ms": recv + 1, "bid": "99.5", "ask": "99.51", "source_id": "fixture"})
+    doc, _ = mi.import_quotes(rows, [QSOURCE], coin, "fixture")
+    return doc
+
+
+def _frame(n=N, breakout=None, level=100.0):
+    close = np.full(n, level)
+    if breakout is not None:
+        for i, px in breakout.items():
+            close[i] = px
+    opens = np.concatenate([[close[0]], close[:-1]])
+    df = pd.DataFrame({"open": opens, "high": np.maximum(opens, close) + 0.5,
+                       "low": np.minimum(opens, close) - 0.5, "close": close, "volume": 1.0})
+    df.index = pd.to_datetime(T0 + np.arange(n) * H, unit="ms")
+    return df
+
+
+def _run(df, cal=None, quotes=None, params=None, cutoff=None):
+    cal = cal if cal is not None else _calendar([_event()])[0]
+    events = mi.calendar_payload(cal, "1" * 64, cutoff)
+    spread = mi.quote_payload(quotes, "2" * 64, cutoff) if quotes is not None else None
+    return _reg().apply_strategy(NAME, df, {**SEED, **(params or {}), "event_records": events,
+                                            "spread_records": spread})
+
+
+UP = {EVENT_BAR: 101.2, EVENT_BAR + 1: 101.5, EVENT_BAR + 2: 101.7}
+def test_simulator_fills_at_the_next_bar_open_and_time_stop_owns_the_holding_limit():
+    df = _frame(breakout=UP)
+    sig = ensure_atr_indicator(_run(df, quotes=_quotes()))
+    bt = Backtester(initial_capital=1000.0, platform="hyperliquid",
+                    open_strategy={"name": NAME, "params": dict(SEED)},
+                    close_strategies=[{"name": "time_stop", "params": {"max_bars": SEED["holding_bars"]}}],
+                    stop_loss_atr_mult=5.0, direction="both", comparison_mode="approximate")
+    res = bt.run(sig, strategy_name=NAME, symbol="BTC/USDT", timeframe="1h", save=False)
+    assert len(res["trades"]) == 1
+    t = res["trades"][0]
+    assert t["side"] == "long" and pd.Timestamp(t["entry_date"]) == df.index[EVENT_BAR + 1]
+    assert t["exit_reason"] == f"time_stop:{SEED['holding_bars']}"
+
+
+def test_composer_keeps_the_close_owner_when_entry_inputs_are_missing_and_admission_refuses_every_mode():
+    reg = _reg()
+    df = _frame(breakout=UP).iloc[:EVENT_BAR + 1]
+    params = dict(SEED)
+    ctx = {"side": "long", "avg_cost": 100.0, "current_quantity": 1.0, "initial_quantity": 1.0, "bars_held": 6}
+    held = evaluate_open_close(reg.apply_strategy, reg.get_strategy, df, NAME, None, ["time_stop"], "long",
+                               params=params, position_ctx=ctx, close_evaluate=close_evaluate,
+                               close_params_by_name={"time_stop": {"max_bars": 6}})
+    assert held.open_signal == 0 and held.open_result_df["meb_reason"].iloc[-1] == "calendar_unavailable"
+    out = finalize_decision(held, "long")
+    assert out["close_fraction"] == 1.0 and out["close_strategy"] == "time_stop"
+    for positional, open_name, closes, mode, ack, role in (
+            (NAME, None, None, GateMode(GATE_MODE_PAPER), Acknowledgement(False), "open"),
+            (NAME, None, None, GateMode(GATE_MODE_LIVE), Acknowledgement(True), "open"),
+            (NAME, None, None, GateMode(GATE_MODE_MISSING), Acknowledgement(True), "open"),
+            ("breakout", None, [NAME], GateMode(GATE_MODE_PAPER), Acknowledgement(True), "close")):
+        with pytest.raises(ValueError, match=f"{role} strategy '{NAME}' is production_refused"):
+            admit_configured_strategies(positional, open_name, closes, mode, ack, reg.get_strategy, get_close)
+
+
+def _write_gz_csv(df, path):
+    buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
+        gz.write(df.to_csv(index=False, lineterminator="\n").encode())
+    with open(path, "wb") as fh:
+        fh.write(buf.getvalue())
+
+
+@pytest.fixture(scope="module")
+def research_inputs(tmp_path_factory):
+    import storage
+    root = tmp_path_factory.mktemp("macro_inputs")
+    df = _frame(breakout=UP)
+    rows = df.reset_index(drop=True)
+    rows.insert(0, "timestamp", df.index.as_unit("ms").asi8.astype("int64"))
+    db = str(root / "ohlcv.db")
+    storage.init_db(db)
+    storage.store_ohlcv(rows, "binanceus", "BTC/USDT", "1h", db_path=db)
+    cal_path = str(root / "cal.json")
+    cal_sha = mi.write_artifact(cal_path, _calendar([_event()])[0])
+    q_path = str(root / "quotes.json")
+    q_sha = mi.write_artifact(q_path, _quotes())
+    _write_gz_csv(rows[["timestamp", "open", "high", "low", "close", "volume"]], str(root / "BTC_1h.csv.gz"))
+    with open(root / "meta.json", "w") as fh:
+        json.dump({"universe": [{"name": "BTC", "szDecimals": 5, "maxLeverage": 40}]}, fh)
+    manifest = {
+        "schema": om.SCHEMA_V4, "study": "macro_fixture", "venue": "hyperliquid",
+        "provenance": {"kind": "venue", "label": "fixture candles"}, "interval": "1h", "warmup_bars": 40,
+        "windows": {"test": {"start": "2026-01-07", "end": "2026-01-11"}},
+        "costs": {"taker_fee_pct": 0.00045, "maker_fee_pct": 0.00015, "slippage_bps": 5.0,
+                  "min_notional_usd": 10.0, "min_notional_margin": 0.03},
+        "venue_reference": {"meta": {"path": "meta.json", "sha256": om.sha256_file(str(root / "meta.json"))}},
+        "datasets": [{"coin": "BTC", "symbol": "BTC/USDT", "size_decimals": 5, "half_spread_bps": 0.1,
+                      "candles": {"path": "BTC_1h.csv.gz", "sha256": om.sha256_file(str(root / "BTC_1h.csv.gz"))},
+                      "macro_calendar": {"path": "cal.json", "sha256": cal_sha},
+                      "macro_quotes": {"path": "quotes.json", "sha256": q_sha}}],
+    }
+    with open(root / "manifest.json", "w") as fh:
+        json.dump(manifest, fh)
+    env = dict(os.environ, GO_TRADER_OHLCV_CACHE_DB=db)
+    params = {**SEED, "calendar_path": cal_path, "calendar_sha256": cal_sha, "quote_path": q_path,
+              "quote_sha256": q_sha}
+    return {"root": root, "env": env, "params": params, "manifest": str(root / "manifest.json"), "df": df}
+
+
+def test_cached_single_run_attaches_the_pinned_artifacts(research_inputs):
+    proc = subprocess.run([sys.executable, "-c", RUN_BACKTEST_SNIPPET, json.dumps(research_inputs["params"])],
+                          cwd=_REPO, env=research_inputs["env"], capture_output=True, text=True, timeout=600)
+    assert proc.returncode == 0, proc.stderr[-3000:] + proc.stdout[-3000:]
+    assert "Macro-event inputs:" in proc.stdout
+    trades = json.loads(next(l for l in proc.stdout.splitlines() if l.startswith("RESULT")).split(" ", 1)[1])
+    assert trades == [[str(research_inputs["df"].index[EVENT_BAR + 1]), "long", "time_stop:6"]]
+    bad = dict(research_inputs["params"], calendar_sha256="f" * 64)
+    proc = subprocess.run([sys.executable, "-c", RUN_BACKTEST_SNIPPET, json.dumps(bad)], cwd=_REPO,
+                          env=research_inputs["env"], capture_output=True, text=True, timeout=600)
+    assert proc.returncode != 0 and "sha256" in (proc.stderr + proc.stdout)
+
+
+def test_manifest_v4_contract_refuses_old_schemas_and_mismatched_pins(research_inputs, tmp_path):
+    with open(research_inputs["manifest"]) as fh:
+        raw = json.load(fh)
+    old = dict(raw, schema=om.SCHEMA_V3)
+    path = str(research_inputs["root"] / "old.json")
+    with open(path, "w") as fh:
+        json.dump(old, fh)
+    with pytest.raises(om.ManifestError, match="macro_calendar and macro_quotes need schema"):
+        om.load_manifest(path)
+    m = om.load_manifest(research_inputs["manifest"])
+    ds = m["datasets"][0]
+    win = m["windows"]["test"]
+    inputs, cov = om.attach_macro_events(m, ds, win, research_inputs["params"])
+    assert inputs["event_records"]["available"] and cov["calendar"]["eligible_events"] == 1
+    with pytest.raises(om.ManifestError, match="pins calendar"):
+        om.attach_macro_events(m, ds, win, dict(research_inputs["params"], calendar_sha256="e" * 64))
+    quotes_only = copy.deepcopy(raw)
+    del quotes_only["datasets"][0]["macro_calendar"]
+    path = str(research_inputs["root"] / "quotes_only.json")
+    with open(path, "w") as fh:
+        json.dump(quotes_only, fh)
+    with pytest.raises(om.ManifestError, match="macro_quotes needs a macro_calendar"):
+        om.load_manifest(path)
